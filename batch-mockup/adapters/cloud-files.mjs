@@ -4,13 +4,13 @@ import { gzipSync, gunzipSync } from 'node:zlib';
 import { catalogDatabase, catalogTransaction } from '../../lib/server/catalog-database.ts';
 import { saveCatalogFile, readCatalogFile } from '../../lib/server/catalog-files.ts';
 import { assertStorageRoom, STORAGE_FULL } from '../../lib/server/quota.ts';
-import { currentPrices, ceilingMicroCents, microToCents, holdCredits } from '../../lib/server/credits.ts';
+import { currentPrices, ceilingMicroCents, expressPriceSnapshot, microToCents, holdCredits } from '../../lib/server/credits.ts';
 import { emptyWpsProductionState } from '../../lib/wps-production.ts';
 import { withFileStorage, hash, fail } from './a-files.mjs';
 export const CLOUD_ROOT = '/tmp/workwear-batch-runtime';
 export const workspaceId = () => process.env.BATCH_WORKSPACE || 'main';
 const decode = row => row.content_json ?? JSON.parse(gunzipSync(row.content_gzip).toString('utf8'));
-export async function cloudStorage(action, { workspace = workspaceId(), lease } = {}) {
+export async function cloudStorage(action, { workspace = workspaceId(), lease, lockedRoute = null } = {}) {
   if (!/^[a-zA-Z0-9_-]{1,80}$/.test(workspace)) throw fail('工作区无效');
   const db = catalogDatabase(), reads = new Map(), pending = new Map(), queue = [], cache = new Map();
   let preloaded=false,productionDirectories=null;
@@ -109,11 +109,13 @@ export async function cloudStorage(action, { workspace = workspaceId(), lease } 
             if(tenant.billing_mode!=='exempt'){
               const key='production-jobs/'+task.payload.jobId+'/state.json';
               const job=task.kind==='production'?(pending.get(key)??await load(key)):null;
-              const snapshot=await currentPrices();
-              const amountCents=microToCents(ceilingMicroCents(snapshot,task.kind==='analysis'?{analyze:true}:{route:job.route}));
+              const wallet=task.kind==='production'&&job.route==='generate'&&job.provider==='evolink'?'express':'standard';
+              const rawPrices=await currentPrices();
+              const snapshot=wallet==='express'?expressPriceSnapshot(rawPrices):rawPrices;
+              const amountCents=microToCents(ceilingMicroCents(snapshot,task.kind==='analysis'?{analyze:true}:{route:job.route,transparentBackground:job.transparentBackground}));
               await holdCredits(client,{id:workspace+':'+task.id,tenantId:tenant.id,kind:task.kind,
                 jobRef:task.kind==='analysis'?task.payload.caseId:job.caseId+'/'+(job.artworkId||job.id),
-                billingMode:tenant.billing_mode,amountCents,snapshot});
+                billingMode:tenant.billing_mode,amountCents,snapshot,wallet,lockedExpress:lockedRoute==='evolink'});
             }
           }
           // Every finished artwork asks for its requirement's mock-ups; one waiting render already reads

@@ -87,7 +87,7 @@ export async function workbenchData(root,{wpsOnly=false,showCost=false}={}){
 export async function service(root,path,method,body={},options={}){
  const queue=options.enqueue||(()=>{throw fail('后台任务未连接',503);});
  if(method==='GET'){
-  if(path==='/api/prices'){const prices=await currentPrices();return {analyze:microToCents(ceilingMicroCents(prices,{analyze:true})),...Object.fromEntries(['generate','enhance','reuse'].map(route=>[route,microToCents(ceilingMicroCents(prices,{route}))])),exempt:options.workspace==='main'};}
+  if(path==='/api/prices'){const prices=await currentPrices();return {analyze:microToCents(ceilingMicroCents(prices,{analyze:true})),...Object.fromEntries(['generate','enhance','reuse'].map(route=>[route,microToCents(ceilingMicroCents(prices,{route}))])),generateOpaque:microToCents(ceilingMicroCents(prices,{route:'generate',transparentBackground:false})),generateExpress:microToCents(ceilingMicroCents(prices,{route:'generate',wallet:'express'})),generateExpressOpaque:microToCents(ceilingMicroCents(prices,{route:'generate',wallet:'express',transparentBackground:false})),enhanceOpaque:microToCents(ceilingMicroCents(prices,{route:'enhance',transparentBackground:false})),reuseOpaque:microToCents(ceilingMicroCents(prices,{route:'reuse',transparentBackground:false})),exempt:options.exempt??options.workspace==='main'};}
   if(path==='/api/mockups')return readMockupState(root,body.caseId);
   if(path==='/api/requirements')return workbenchData(root,{wpsOnly:options.wpsOnly,showCost:(options.workspace||'main')==='main'});
   // The garment editor's "my artworks" strip: the newest studio results only, not the whole workbench.

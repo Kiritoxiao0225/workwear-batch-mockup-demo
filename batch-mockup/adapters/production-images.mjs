@@ -32,7 +32,7 @@ const GENERATION = {
   // Sunburst returns the transparent artwork directly and only receives the images the artwork uses.
   evolink: { provider: 'evolink', model: 'gpt-image-2.5-sunburst', size: 'auto', quality: 'medium', background: 'transparent', output_format: 'png', n: 1, references: 'artwork' },
 };
-/** The route an artwork is drawn on: the one picked on the page (新通道 / 原通道), else the configured default. */
+/** The route an artwork is drawn on: the one picked on the page (经典通道 / 极速通道), else the configured default. */
 export const imageProviderFor = (chosen, env = process.env) => (chosen ?? env.ARTWORK_IMAGE_PROVIDER) === 'evolink' ? 'evolink' : 'cliproxy';
 export const productionPolicyFor = (env = process.env, chosen) => ({ version: 1, generation: GENERATION[imageProviderFor(chosen, env)], enhancement: { provider: 'mediakit', tool_version: 'standard', multiple: 2 }, cutout: { provider: 'meitu', command: 'image-cutout', model_type: 2 } });
 export const productionPolicy = productionPolicyFor();
@@ -153,7 +153,7 @@ export async function configuredProduction() {
   }
   async function generate(input, dir) {
     const chosen = imageProviderFor(input.provider, e);
-    if (chosen === 'evolink' ? !e.EVOLINK_API_KEY?.trim() : !base) throw Object.assign(new Error(`${chosen === 'evolink' ? '原通道' : '新通道'}暂未开通，没有发出请求，请换另一个通道`), { definiteFailure: true });
+    if (chosen === 'evolink' ? !e.EVOLINK_API_KEY?.trim() : !base) throw Object.assign(new Error(`${chosen === 'evolink' ? '极速通道' : '经典通道'}暂未开通，没有发出请求，请换另一个通道`), { definiteFailure: true });
     if (chosen === 'evolink') return evolinkGenerate(input, dir, { env: e });
     const options = { ...GENERATION.cliproxy }; delete options.provider; delete options.references; delete options.aspect;
     // As with Sunburst: transparent unless the artwork turned it off, and only the images it uses.
@@ -175,14 +175,14 @@ export async function configuredProduction() {
     try {
       r = await fetch(base.href.replace(/\/$/u,'')+'/images/'+(images.length?'edits':'generations'), { method:'POST',headers,body,redirect:'error',signal:AbortSignal.timeout(RELAY_WAIT_MS),dispatcher:waitUpTo(RELAY_WAIT_MS) });
       raw = await r.text();
-    } catch (error) { throw relayMiss('新通道连接中断或超时', error); }
+    } catch (error) { throw relayMiss('经典通道连接中断或超时', error); }
     await record(dir,'response.json',raw);
     await saveJSON(resolve(dir,'http.json'),{status:r.status,requestId:r.headers.get('x-request-id')});
     // Rate limits and relay faults pass; lost authorisation or a refused request comes back the same way.
-    if (r.status===408||r.status===429||r.status>=500) throw relayMiss(`生图接口HTTP ${r.status}（${r.status===429?'新通道限速':'新通道暂时出错'}）`);
+    if (r.status===408||r.status===429||r.status>=500) throw relayMiss(`生图接口HTTP ${r.status}（${r.status===429?'经典通道限速':'经典通道暂时出错'}）`);
     if (!r.ok) throw Object.assign(new Error(`生图接口HTTP ${r.status}；没有自动重试`), { definiteFailure:r.status>=400&&r.status<500 });
-    let result; try { result=JSON.parse(raw); } catch { throw relayMiss('新通道返回不完整'); }
-    if(result.data?.length!==1||typeof result.data[0].b64_json!=='string') throw relayMiss('新通道没有返回图片');
+    let result; try { result=JSON.parse(raw); } catch { throw relayMiss('经典通道返回不完整'); }
+    if(result.data?.length!==1||typeof result.data[0].b64_json!=='string') throw relayMiss('经典通道没有返回图片');
     const fitted = await fitDrawing(Buffer.from(result.data[0].b64_json,'base64'), input.size, input.aspect);
     return { ...fitted, cost: { provider: 'codex', cny: 0, method: 'subscription' }, transparentRequested: options.background === 'transparent' };
   }

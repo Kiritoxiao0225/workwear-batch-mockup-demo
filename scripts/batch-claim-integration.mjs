@@ -60,7 +60,7 @@ try {
   await db().query("UPDATE batch_queue SET payload=payload||jsonb_build_object('retryAt',$2::text) WHERE id=$1", [later, new Date(Date.now() - 1000).toISOString()]);
   assert.equal((await claimNextTask('w1', 'main')).id, later, '到了时间就领');
   assert.equal(await flagStop('main', randomUUID()), false, '队列里没有就说明已结束');
-  pass('新通道没出图的图稿等到重试时间再领；停止重试立刻生效');
+  pass('经典通道没出图的图稿等到重试时间再领；停止重试立刻生效');
   assert.equal(workerConcurrency(), 3); assert.equal(workerConcurrency('20'), 20);
   assert.throws(() => workerConcurrency('0')); assert.throws(() => workerConcurrency('51')); assert.throws(() => workerConcurrency('2.5'));
   pass('并发数默认 3，可配置 1–50');

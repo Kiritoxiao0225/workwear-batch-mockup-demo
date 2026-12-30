@@ -1212,6 +1212,95 @@
   padding: 5px 6px;
   font-size: 12px;
 }
+.saas-app .studio-page .channel-seg {
+  overflow: visible;
+}
+.saas-app .studio-page .channel-option {
+  position: relative;
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  border-radius: 5px;
+  color: var(--muted);
+}
+.saas-app .studio-page .channel-option.on {
+  background: var(--panel);
+  color: var(--ink);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+.saas-app .studio-page .channel-seg .channel-btn {
+  flex: 0 1 auto;
+  padding: 5px 2px 5px 6px;
+  background: transparent;
+  box-shadow: none;
+  color: inherit;
+  font-size: 12px;
+}
+.saas-app .studio-page .channel-option.on .channel-btn {
+  font-weight: 600;
+}
+.saas-app .studio-page .channel-seg .channel-tip {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  padding: 0;
+  margin-right: 4px;
+  border-radius: 50%;
+  border: 1px solid currentColor;
+  background: transparent;
+  box-shadow: none;
+  color: inherit;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  opacity: 0.72;
+  cursor: pointer;
+}
+.saas-app .studio-page .channel-seg .channel-tip:hover,
+.saas-app .studio-page .channel-seg .channel-tip:focus-visible,
+.saas-app .studio-page .channel-option.tip-open .channel-tip {
+  opacity: 1;
+}
+.saas-app .studio-page .channel-tip-pop {
+  position: absolute;
+  bottom: calc(100% + 7px);
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 5px 9px;
+  border-radius: 6px;
+  background: var(--ink);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.18);
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.14s ease;
+  z-index: 25;
+}
+.saas-app .studio-page .channel-option:first-child .channel-tip-pop {
+  left: 0;
+  transform: none;
+}
+.saas-app .studio-page .channel-option:last-child .channel-tip-pop {
+  left: auto;
+  right: 0;
+  transform: none;
+}
+.saas-app .studio-page .channel-option.tip-open .channel-tip-pop,
+.saas-app .studio-page .channel-seg .channel-tip:hover + .channel-tip-pop,
+.saas-app .studio-page .channel-seg .channel-tip:focus-visible + .channel-tip-pop {
+  opacity: 1;
+  visibility: visible;
+}
 .saas-app .studio-page .col-left .sub {
   margin: 6px 0 0;
 }

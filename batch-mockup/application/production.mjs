@@ -20,7 +20,7 @@ export function notSent(error){
   return leaves.length>0&&leaves.every(e=>['connect','getaddrinfo'].includes(e.syscall)||e.code==='UND_ERR_CONNECT_TIMEOUT');
 }
 const STAGES={generate:'生图',enhance:'高清',cutout:'抠图','upscale-1':'放大','upscale-2':'放大'};
-// 新通道 (the Codex relay) costs nothing per picture, so one it did not deliver goes back in the
+// 经典通道 (the Codex relay) costs nothing per picture, so one it did not deliver goes back in the
 // queue until it comes or a person presses 停止重试: 1, 2, 5, then every 10 minutes.
 export const RETRY_WAITS_MS=[60_000,120_000,300_000,600_000];
 export const retryWait=retries=>RETRY_WAITS_MS[Math.min(retries,RETRY_WAITS_MS.length)-1];
@@ -28,7 +28,7 @@ export const retryWait=retries=>RETRY_WAITS_MS[Math.min(retries,RETRY_WAITS_MS.l
 export function scheduleRetry(job,reason){
   job.retries=(job.retries||0)+1;const wait=retryWait(job.retries);
   job.status='queued';job.phase='retry';job.retryAt=new Date(Date.now()+wait).toISOString();
-  job.error=`${reason.replace(/[。；]+$/u,'')}；${wait/60_000} 分钟后自动重试（已试 ${job.retries} 次），新通道不扣费`;
+  job.error=`${reason.replace(/[。；]+$/u,'')}；${wait/60_000} 分钟后自动重试（已试 ${job.retries} 次），经典通道不扣费`;
   return job;
 }
 const errorText=(e,stage)=>(artworkNetworkFailure(e,stage)?.message||String(e?.message||e?.code||e))+(notSent(e)?'请求没有发出，不扣费，可直接重新制作。':'');

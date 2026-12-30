@@ -11,12 +11,26 @@ export type BillableAction = 'analyze' | 'generate' | 'enhance' | 'cutout' | 'cu
 /** Background-removal action for the engine that actually ran. */
 export const cutoutAction = (engine: string): BillableAction => (engine === 'meitu' ? 'cutout' : 'cutout_standard');
 export type HoldKind = 'analysis' | 'production' | 'recognize';
+export type CreditWallet = 'standard' | 'express';
 
 /** 1 credit = 1 cent; a price carries 1000 micro-cents so sub-cent actions stay exact. */
 export const MICRO_PER_CENT = 1000;
+/** Express channel (极速通道) generation is priced at 1.5× the standard generation rate. */
+export const EXPRESS_GENERATE_NUM = 3;
+export const EXPRESS_GENERATE_DEN = 2;
+export const expressMicroCents = (micro: number) => Math.ceil((micro * EXPRESS_GENERATE_NUM) / EXPRESS_GENERATE_DEN);
 
 export type PriceEntry = { action: BillableAction; costMicroCents: number; multiplierMilli: number; userMicroCents: number };
 export type PriceSnapshot = { takenAt: string; unit: 'micro_cents'; rounding: 'ceil_at_settlement'; prices: PriceEntry[] };
+
+/** Return a price snapshot with `generate` scaled to 1.5× for the express channel (极速通道). */
+export const expressPriceSnapshot = (snapshot: PriceSnapshot): PriceSnapshot => ({
+  ...snapshot,
+  prices: snapshot.prices.map(entry =>
+    entry.action === 'generate'
+      ? { ...entry, userMicroCents: expressMicroCents(entry.userMicroCents) }
+      : entry),
+});
 
 /** Current prices, newest effective row per action. */
 export async function currentPrices(): Promise<PriceSnapshot> {
@@ -54,14 +68,19 @@ export const priceOf = (snapshot: PriceSnapshot, action: BillableAction) => {
  * appended when the output still carries a background — so the ceiling is one route plus at
  * most one cut-out, never all three.
  */
-export function ceilingMicroCents(snapshot: PriceSnapshot, plan: { route?: 'generate' | 'enhance' | 'reuse'; analyze?: boolean; recognize?: boolean }) {
+export function ceilingMicroCents(snapshot: PriceSnapshot, plan: {
+  route?: 'generate' | 'enhance' | 'reuse'; analyze?: boolean; recognize?: boolean;
+  wallet?: CreditWallet; transparentBackground?: boolean;
+}) {
+  const priced = plan.wallet === 'express' ? expressPriceSnapshot(snapshot) : snapshot;
   let micro = 0;
-  if (plan.analyze) micro += priceOf(snapshot, 'analyze').userMicroCents;
-  if (plan.recognize) micro += priceOf(snapshot, 'recognize').userMicroCents * 2; // apron recognition may call twice
+  if (plan.analyze) micro += priceOf(priced, 'analyze').userMicroCents;
+  if (plan.recognize) micro += priceOf(priced, 'recognize').userMicroCents * 2; // apron recognition may call twice
   if (plan.route) {
-    if (plan.route === 'generate') micro += priceOf(snapshot, 'generate').userMicroCents;
-    if (plan.route === 'enhance') micro += priceOf(snapshot, 'enhance').userMicroCents;
-    micro += priceOf(snapshot, 'cutout').userMicroCents;
+    if (plan.route === 'generate') micro += priceOf(priced, 'generate').userMicroCents;
+    if (plan.route === 'enhance') micro += priceOf(priced, 'enhance').userMicroCents;
+    // When transparentBackground is explicitly false, cutout is never invoked so we don't over-hold for it.
+    if (plan.transparentBackground !== false) micro += priceOf(priced, 'cutout').userMicroCents;
   }
   return micro;
 }
@@ -78,21 +97,23 @@ export const microToCents = (micro: number) => Math.ceil(micro / MICRO_PER_CENT)
 export async function holdCredits(client: Client, input: {
   id: string; tenantId: string; kind: HoldKind; jobRef: string;
   billingMode: 'charge' | 'exempt'; amountCents: number; snapshot: PriceSnapshot;
+  wallet?: CreditWallet; lockedExpress?: boolean;
 }) {
   const amount = Math.max(0, Math.trunc(input.amountCents));
+  const wallet: CreditWallet = input.wallet ?? 'standard';
   const inserted = await client.query(
-    `INSERT INTO credit_holds(id,tenant_id,kind,job_ref,billing_mode,amount_cents,price_snapshot)
-     VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (id) DO NOTHING
+    `INSERT INTO credit_holds(id,tenant_id,kind,job_ref,billing_mode,amount_cents,price_snapshot,wallet)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (id) DO NOTHING
      RETURNING id`,
-    [input.id, input.tenantId, input.kind, input.jobRef, input.billingMode, amount, input.snapshot]);
+    [input.id, input.tenantId, input.kind, input.jobRef, input.billingMode, amount, input.snapshot, wallet]);
 
   if (!inserted.rowCount) {
     // A repeat submission is fine; a different request reusing the same id is not.
     const existing = await client.query(
-      'SELECT tenant_id, kind, job_ref, amount_cents FROM credit_holds WHERE id=$1', [input.id]);
-    const row = existing.rows[0] as { tenant_id: string; kind: string; job_ref: string; amount_cents: string };
+      'SELECT tenant_id, kind, job_ref, amount_cents, wallet FROM credit_holds WHERE id=$1', [input.id]);
+    const row = existing.rows[0] as { tenant_id: string; kind: string; job_ref: string; amount_cents: string; wallet: CreditWallet };
     if (row.tenant_id !== input.tenantId || row.kind !== input.kind || row.job_ref !== input.jobRef
-      || Number(row.amount_cents) !== amount) {
+      || Number(row.amount_cents) !== amount || row.wallet !== wallet) {
       throw new CatalogHttpError(409, '同一个任务编号对应了不同的计费请求');
     }
     return { held: false as const };
@@ -116,16 +137,29 @@ export async function holdCredits(client: Client, input: {
     throw new CatalogHttpError(402, `今天已用 ${Number(spent)} 积分，本次最多需要 ${amount}，超过每日上限 ${Number(cap)}；明天自动恢复，或联系管理员调高`);
   }
 
-  const charged = await client.query(
-    `UPDATE credit_accounts SET balance_cents = balance_cents - $2, held_cents = held_cents + $2, updated_at = now()
-      WHERE tenant_id = $1 AND balance_cents >= $2
-      RETURNING balance_cents, held_cents`, [input.tenantId, amount]);
+  const charged = wallet === 'express'
+    ? await client.query(
+      `UPDATE credit_accounts
+          SET express_balance_cents = express_balance_cents - $2,
+              express_held_cents = express_held_cents + $2,
+              updated_at = now()
+        WHERE tenant_id = $1 AND express_balance_cents >= $2
+        RETURNING express_balance_cents AS balance_cents, express_held_cents AS held_cents`,
+      [input.tenantId, amount])
+    : await client.query(
+      `UPDATE credit_accounts SET balance_cents = balance_cents - $2, held_cents = held_cents + $2, updated_at = now()
+        WHERE tenant_id = $1 AND balance_cents >= $2
+        RETURNING balance_cents, held_cents`, [input.tenantId, amount]);
   if (!charged.rowCount) {
-    throw new CatalogHttpError(402, `积分不足：本次最多需要 ${amount} 分，请联系管理员开通额度`);
+    throw new CatalogHttpError(402, wallet === 'express'
+      ? input.lockedExpress
+        ? `极速通道余额不足：本次最多需要 ${amount} 积分，请联系管理员充值`
+        : `极速通道余额不足：本次最多需要 ${amount} 积分，请切换「经典通道」或联系管理员充值`
+      : `积分不足：本次最多需要 ${amount} 分，请联系管理员开通额度`);
   }
   const account = charged.rows[0] as { balance_cents: string; held_cents: string };
   await writeLedger(client, {
-    tenantId: input.tenantId, kind: 'hold', amountCents: -amount,
+    tenantId: input.tenantId, wallet, kind: 'hold', amountCents: -amount,
     balanceAfter: Number(account.balance_cents), heldAfter: Number(account.held_cents),
     holdId: input.id, reason: `冻结：${input.kind} ${input.jobRef}`,
   });
@@ -144,20 +178,30 @@ export async function settleHold(holdId: string, tenantId: string, attempts: Att
   return catalogTransaction(async raw => {
     const client = raw as Client;
     const found = await client.query(
-      `SELECT tenant_id, state, billing_mode, amount_cents, price_snapshot, kind, job_ref
+      `SELECT tenant_id, state, billing_mode, amount_cents, price_snapshot, kind, job_ref, wallet
          FROM credit_holds WHERE id=$1 FOR UPDATE`, [holdId]);
     if (!found.rowCount) throw new CatalogHttpError(404, `计费记录不存在：${holdId}`);
     const hold = found.rows[0] as {
       tenant_id: string; state: 'held' | 'settled' | 'released' | 'disputed';
       billing_mode: 'charge' | 'exempt'; amount_cents: string; price_snapshot: PriceSnapshot;
-      kind: HoldKind; job_ref: string;
+      kind: HoldKind; job_ref: string; wallet: CreditWallet;
     };
     if (hold.tenant_id !== tenantId) throw new CatalogHttpError(403, '计费记录不属于当前账号');
     if (hold.state === 'settled' || hold.state === 'released') return { state: hold.state, alreadyResolved: true as const };
+    // Never let an automated retry/replay overwrite an active human dispute.
+    if (hold.state === 'disputed') return { state: 'disputed' as const, alreadyDisputed: true as const };
 
-    let confirmedMicro = 0; let unknownMicro = 0;
+    // Deduplicate by attemptId (prefer a certain receipt over an unknown one for the same attempt).
+    const deduped = new Map<string, AttemptOutcome>();
     for (const attempt of attempts) {
       if (!attempt.billable) continue;
+      const prev = deduped.get(attempt.attemptId);
+      if (!prev || (!prev.certain && attempt.certain)) deduped.set(attempt.attemptId, attempt);
+    }
+    const uniqueAttempts = [...deduped.values()];
+
+    let confirmedMicro = 0; let unknownMicro = 0;
+    for (const attempt of uniqueAttempts) {
       const price = priceOf(hold.price_snapshot, attempt.action).userMicroCents;
       if (attempt.certain) confirmedMicro += price; else unknownMicro += price;
     }
@@ -166,18 +210,19 @@ export async function settleHold(holdId: string, tenantId: string, attempts: Att
     const unknownCents = microToCents(confirmedMicro + unknownMicro) - confirmedCents;
     const amount = Number(hold.amount_cents);
 
-    if (unknownMicro > 0) {
-      // Never guess: an uncertain call stays frozen until a person decides.
+    if (unknownMicro > 0 || confirmedCents > amount) {
+      // Never guess (or silently truncate a confirmed charge that exceeded the hold):
+      // keep frozen as disputed until a person reviews it.
       await client.query(
         `UPDATE credit_holds SET state='disputed', disputed_at=now(), confirmed_cents=$2, unknown_cents=$3
           WHERE id=$1 AND state='held'`, [holdId, confirmedCents, unknownCents]);
-      await recordUsage(client, tenantId, attempts.filter(a => a.billable && a.certain));
+      await recordUsage(client, tenantId, uniqueAttempts.filter(a => a.certain));
       return { state: 'disputed' as const, confirmedCents, unknownCents };
     }
 
     const settled = Math.min(confirmedCents, amount);
     await applyResolution(client, { holdId, tenantId, hold, settled, confirmedCents, unknownCents: 0, reason: `结算：${hold.kind} ${hold.job_ref}` });
-    await recordUsage(client, tenantId, attempts.filter(a => a.billable));
+    await recordUsage(client, tenantId, uniqueAttempts);
     return { state: settled === 0 ? 'released' as const : 'settled' as const, confirmedCents, unknownCents: 0 };
   });
 }
@@ -187,32 +232,36 @@ export async function releaseHold(holdId: string, tenantId: string, reason = '�
   return catalogTransaction(async raw => {
     const client = raw as Client;
     const found = await client.query(
-      'SELECT tenant_id, state, billing_mode, amount_cents, kind, job_ref FROM credit_holds WHERE id=$1 FOR UPDATE', [holdId]);
+      'SELECT tenant_id, state, billing_mode, amount_cents, kind, job_ref, wallet FROM credit_holds WHERE id=$1 FOR UPDATE', [holdId]);
     if (!found.rowCount) throw new CatalogHttpError(404, `计费记录不存在：${holdId}`);
-    const hold = found.rows[0] as { tenant_id: string; state: string; billing_mode: 'charge' | 'exempt'; amount_cents: string; kind: HoldKind; job_ref: string };
+    const hold = found.rows[0] as { tenant_id: string; state: string; billing_mode: 'charge' | 'exempt'; amount_cents: string; kind: HoldKind; job_ref: string; wallet: CreditWallet };
     if (hold.tenant_id !== tenantId) throw new CatalogHttpError(403, '计费记录不属于当前账号');
     if (hold.state === 'settled' || hold.state === 'released') return { state: hold.state, alreadyResolved: true as const };
+    // Never release an active human dispute automatically.
+    if (hold.state === 'disputed') return { state: 'disputed' as const, alreadyDisputed: true as const };
     await applyResolution(client, { holdId, tenantId, hold, settled: 0, confirmedCents: 0, unknownCents: 0, reason });
     return { state: 'released' as const };
   });
 }
 
-/** An operator's decision on a frozen, uncertain charge. Allowed from `held` or `disputed`. */
+/** An operator's decision on a frozen, uncertain charge. Only allowed on `disputed` holds. */
 export async function adjudicateHold(holdId: string, tenantId: string, decision: 'charge' | 'refund', operatorId: string) {
   return catalogTransaction(async raw => {
     const client = raw as Client;
     const found = await client.query(
-      'SELECT tenant_id, state, billing_mode, amount_cents, confirmed_cents, unknown_cents, kind, job_ref FROM credit_holds WHERE id=$1 FOR UPDATE', [holdId]);
+      'SELECT tenant_id, state, billing_mode, amount_cents, confirmed_cents, unknown_cents, kind, job_ref, wallet FROM credit_holds WHERE id=$1 FOR UPDATE', [holdId]);
     if (!found.rowCount) throw new CatalogHttpError(404, `计费记录不存在：${holdId}`);
-    const hold = found.rows[0] as Record<string, string> & { state: string };
+    const hold = found.rows[0] as Record<string, string> & { state: string; wallet: CreditWallet };
     if (hold.tenant_id !== tenantId) throw new CatalogHttpError(403, '计费记录不属于当前账号');
     if (hold.state === 'settled' || hold.state === 'released') return { state: hold.state, alreadyResolved: true as const };
-    const confirmed = Number(hold.confirmed_cents ?? 0);
-    const unknown = Number(hold.unknown_cents ?? 0);
-    const settled = Math.min(decision === 'charge' ? confirmed + unknown : confirmed, Number(hold.amount_cents));
+    if (hold.state !== 'disputed') throw new CatalogHttpError(409, '该笔冻结仍在处理中，尚未进入待裁定状态');
+    const amount = Number(hold.amount_cents);
+    const confirmed = Math.min(Number(hold.confirmed_cents ?? 0), amount);
+    const unknown = Math.min(Number(hold.unknown_cents ?? 0), Math.max(0, amount - confirmed));
+    const settled = Math.min(decision === 'charge' ? confirmed + unknown : confirmed, amount);
     await applyResolution(client, {
       holdId, tenantId,
-      hold: hold as unknown as { billing_mode: 'charge' | 'exempt'; amount_cents: string; kind: HoldKind; job_ref: string },
+      hold: hold as unknown as { billing_mode: 'charge' | 'exempt'; amount_cents: string; kind: HoldKind; job_ref: string; wallet: CreditWallet },
       settled, confirmedCents: confirmed, unknownCents: unknown,
       reason: decision === 'charge' ? '人工裁定：确认收费' : '人工裁定：退回未知部分', operatorId,
     });
@@ -222,10 +271,11 @@ export async function adjudicateHold(holdId: string, tenantId: string, decision:
 
 async function applyResolution(client: Client, input: {
   holdId: string; tenantId: string;
-  hold: { billing_mode: 'charge' | 'exempt'; amount_cents: string; kind: HoldKind; job_ref: string };
+  hold: { billing_mode: 'charge' | 'exempt'; amount_cents: string; kind: HoldKind; job_ref: string; wallet: CreditWallet };
   settled: number; confirmedCents: number; unknownCents: number; reason: string; operatorId?: string;
 }) {
   const amount = Number(input.hold.amount_cents);
+  const wallet: CreditWallet = input.hold.wallet ?? 'standard';
   const state = input.settled === 0 ? 'released' : 'settled';
   const moved = await client.query(
     `UPDATE credit_holds SET state=$2, settled_cents=$3, confirmed_cents=$4, unknown_cents=$5, resolved_at=now()
@@ -235,14 +285,22 @@ async function applyResolution(client: Client, input: {
 
   if (input.hold.billing_mode === 'exempt' || amount === 0) return;
   // Release the whole hold, then charge back only what was actually used.
-  const account = await client.query(
-    `UPDATE credit_accounts
-        SET held_cents = held_cents - $2, balance_cents = balance_cents + ($2 - $3), updated_at = now()
-      WHERE tenant_id = $1 RETURNING balance_cents, held_cents`,
-    [input.tenantId, amount, input.settled]);
+  const account = wallet === 'express'
+    ? await client.query(
+      `UPDATE credit_accounts
+          SET express_held_cents = express_held_cents - $2,
+              express_balance_cents = express_balance_cents + ($2 - $3),
+              updated_at = now()
+        WHERE tenant_id = $1 RETURNING express_balance_cents AS balance_cents, express_held_cents AS held_cents`,
+      [input.tenantId, amount, input.settled])
+    : await client.query(
+      `UPDATE credit_accounts
+          SET held_cents = held_cents - $2, balance_cents = balance_cents + ($2 - $3), updated_at = now()
+        WHERE tenant_id = $1 RETURNING balance_cents, held_cents`,
+      [input.tenantId, amount, input.settled]);
   const row = account.rows[0] as { balance_cents: string; held_cents: string };
   await writeLedger(client, {
-    tenantId: input.tenantId, kind: state === 'released' ? 'release' : 'settle',
+    tenantId: input.tenantId, wallet, kind: state === 'released' ? 'release' : 'settle',
     amountCents: state === 'released' ? amount : amount - input.settled,
     balanceAfter: Number(row.balance_cents), heldAfter: Number(row.held_cents),
     holdId: input.holdId, reason: input.reason, operatorId: input.operatorId,
@@ -259,84 +317,234 @@ async function recordUsage(client: Client, tenantId: string, attempts: AttemptOu
 }
 
 async function writeLedger(client: Client, entry: {
-  tenantId: string; kind: 'grant' | 'hold' | 'settle' | 'release' | 'adjust';
+  tenantId: string; wallet?: CreditWallet; kind: 'grant' | 'hold' | 'settle' | 'release' | 'adjust';
   amountCents: number; balanceAfter: number; heldAfter: number;
   holdId?: string; reason: string; operatorId?: string; costEstimateCents?: number;
 }) {
   await client.query(
-    `INSERT INTO credit_ledger(id,tenant_id,kind,amount_cents,balance_after,held_after,hold_id,reason,operator_id,cost_estimate_cents)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-    [randomUUID(), entry.tenantId, entry.kind, entry.amountCents, entry.balanceAfter, entry.heldAfter,
+    `INSERT INTO credit_ledger(id,tenant_id,wallet,kind,amount_cents,balance_after,held_after,hold_id,reason,operator_id,cost_estimate_cents)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+    [randomUUID(), entry.tenantId, entry.wallet ?? 'standard', entry.kind, entry.amountCents, entry.balanceAfter, entry.heldAfter,
       entry.holdId ?? null, entry.reason, entry.operatorId ?? null, entry.costEstimateCents ?? null]);
 }
 
 /** Operator tops a tenant up. Recorded with who did it and why; not reversible by itself. */
-export async function grantCredits(tenantId: string, amountCents: number, reason: string, operatorId: string) {
+export async function grantCredits(
+  tenantId: string, amountCents: number, reason: string, operatorId: string, wallet: CreditWallet = 'standard',
+) {
   const amount = Math.trunc(amountCents);
   if (!Number.isSafeInteger(amount) || amount === 0) throw new CatalogHttpError(400, '发放数量必须是非零整数');
   if (!reason.trim()) throw new CatalogHttpError(400, '请填写发放原因');
   return catalogTransaction(async raw => {
     const client = raw as Client;
-    const updated = await client.query(
-      `UPDATE credit_accounts SET balance_cents = balance_cents + $2, updated_at = now()
-        WHERE tenant_id = $1 AND balance_cents + $2 >= 0 RETURNING balance_cents, held_cents`,
-      [tenantId, amount]);
+    const updated = wallet === 'express'
+      ? await client.query(
+        `UPDATE credit_accounts SET express_balance_cents = express_balance_cents + $2, updated_at = now()
+          WHERE tenant_id = $1 AND express_balance_cents + $2 >= 0
+          RETURNING express_balance_cents AS balance_cents, express_held_cents AS held_cents`,
+        [tenantId, amount])
+      : await client.query(
+        `UPDATE credit_accounts SET balance_cents = balance_cents + $2, updated_at = now()
+          WHERE tenant_id = $1 AND balance_cents + $2 >= 0 RETURNING balance_cents, held_cents`,
+        [tenantId, amount]);
     if (!updated.rowCount) throw new CatalogHttpError(409, '余额不足以扣减，或账号缺少积分账户');
     const row = updated.rows[0] as { balance_cents: string; held_cents: string };
     await writeLedger(client, {
-      tenantId, kind: amount > 0 ? 'grant' : 'adjust', amountCents: amount,
+      tenantId, wallet, kind: amount > 0 ? 'grant' : 'adjust', amountCents: amount,
       balanceAfter: Number(row.balance_cents), heldAfter: Number(row.held_cents),
       reason: reason.trim(), operatorId,
     });
-    return { balanceCents: Number(row.balance_cents) };
+    return { balanceCents: Number(row.balance_cents), wallet };
   });
 }
 
 /**
- * Operator sets the spendable balance to an exact figure. The difference is written to the
+ * Operator sets one wallet's spendable balance to an exact figure. The difference is written to the
  * ledger like any grant; credits frozen by running work are left alone and settle as usual.
  */
-export async function setCreditBalance(tenantId: string, targetCents: number, reason: string, operatorId: string) {
-  const target = Math.trunc(targetCents);
-  if (!Number.isSafeInteger(target) || target < 0) throw new CatalogHttpError(400, '积分必须是不小于 0 的整数');
-  if (!reason.trim()) throw new CatalogHttpError(400, '请填写调整原因');
+export async function setCreditBalance(
+  tenantId: string, targetCents: number, reason: string, operatorId: string, wallet: CreditWallet = 'standard',
+) {
+  const targets = wallet === 'express' ? { expressBalanceCents: targetCents } : { balanceCents: targetCents };
+  const result = await setCreditBalances(tenantId, targets, reason, operatorId);
+  return wallet === 'express'
+    ? { balanceCents: result.expressBalanceCents, deltaCents: result.expressDeltaCents }
+    : { balanceCents: result.balanceCents, deltaCents: result.deltaCents };
+}
+
+/**
+ * Operator atomically tops up standard and/or express balances (by delta) and optionally updates
+ * the tenant's daily spend cap in one database transaction. Row locking prevents concurrent top-ups
+ * or in-flight spend from being overwritten by stale client balances.
+ */
+export async function topUpCreditBalances(
+  tenantId: string,
+  deltas: { balanceDeltaCents?: number; expressDeltaCents?: number; dailyCapCents?: number | null },
+  reason: string,
+  operatorId: string,
+) {
+  const stdDelta = deltas.balanceDeltaCents === undefined ? 0 : Math.trunc(deltas.balanceDeltaCents);
+  const expDelta = deltas.expressDeltaCents === undefined ? 0 : Math.trunc(deltas.expressDeltaCents);
+  const hasCap = deltas.dailyCapCents !== undefined;
+  if (!Number.isSafeInteger(stdDelta) || stdDelta < 0) throw new CatalogHttpError(400, '经典通道充值额必须是不小于 0 的整数');
+  if (!Number.isSafeInteger(expDelta) || expDelta < 0) throw new CatalogHttpError(400, '极速通道充值额必须是不小于 0 的整数');
+  if (stdDelta === 0 && expDelta === 0 && !hasCap) throw new CatalogHttpError(400, '请填写至少一个通道的充值额或每日上限');
+  if ((stdDelta > 0 || expDelta > 0) && !reason.trim()) throw new CatalogHttpError(400, '请填写充值原因');
+  if (deltas.dailyCapCents !== undefined && deltas.dailyCapCents !== null && (!Number.isSafeInteger(deltas.dailyCapCents) || deltas.dailyCapCents < 0)) {
+    throw new CatalogHttpError(400, '每日消费上限必须是不小于 0 的整数');
+  }
   return catalogTransaction(async raw => {
     const client = raw as Client;
-    const found = await client.query('SELECT balance_cents FROM credit_accounts WHERE tenant_id=$1 FOR UPDATE', [tenantId]);
+    const found = await client.query(
+      'SELECT balance_cents, held_cents, express_balance_cents, express_held_cents FROM credit_accounts WHERE tenant_id=$1 FOR UPDATE',
+      [tenantId]);
     if (!found.rowCount) throw new CatalogHttpError(404, '账号缺少积分账户');
-    const delta = target - Number((found.rows[0] as { balance_cents: string }).balance_cents);
-    if (delta === 0) return { balanceCents: target, deltaCents: 0 };
-    const updated = await client.query(
-      `UPDATE credit_accounts SET balance_cents = $2, updated_at = now() WHERE tenant_id = $1
-        RETURNING balance_cents, held_cents`, [tenantId, target]);
-    const row = updated.rows[0] as { balance_cents: string; held_cents: string };
-    await writeLedger(client, {
-      tenantId, kind: delta > 0 ? 'grant' : 'adjust', amountCents: delta,
-      balanceAfter: Number(row.balance_cents), heldAfter: Number(row.held_cents),
-      reason: reason.trim(), operatorId,
-    });
-    return { balanceCents: target, deltaCents: delta };
+    const updated = (stdDelta > 0 || expDelta > 0)
+      ? await client.query(
+        `UPDATE credit_accounts
+            SET balance_cents = balance_cents + $2,
+                express_balance_cents = express_balance_cents + $3,
+                updated_at = now()
+          WHERE tenant_id = $1
+          RETURNING balance_cents, held_cents, express_balance_cents, express_held_cents`,
+        [tenantId, stdDelta, expDelta])
+      : found;
+    const row = updated.rows[0] as {
+      balance_cents: string; held_cents: string; express_balance_cents: string; express_held_cents: string;
+    };
+    if (stdDelta > 0) {
+      await writeLedger(client, {
+        tenantId, wallet: 'standard', kind: 'grant', amountCents: stdDelta,
+        balanceAfter: Number(row.balance_cents), heldAfter: Number(row.held_cents),
+        reason: reason.trim(), operatorId,
+      });
+    }
+    if (expDelta > 0) {
+      await writeLedger(client, {
+        tenantId, wallet: 'express', kind: 'grant', amountCents: expDelta,
+        balanceAfter: Number(row.express_balance_cents), heldAfter: Number(row.express_held_cents),
+        reason: reason.trim(), operatorId,
+      });
+    }
+    if (hasCap) {
+      await client.query('UPDATE tenants SET daily_spend_cap_cents = $2 WHERE id = $1', [tenantId, deltas.dailyCapCents]);
+    }
+    return {
+      balanceCents: Number(row.balance_cents), deltaCents: stdDelta,
+      expressBalanceCents: Number(row.express_balance_cents), expressDeltaCents: expDelta,
+    };
+  });
+}
+
+/**
+ * Operator sets standard and/or express spendable balances (and optionally the daily spend cap)
+ * atomically in one transaction. Only wallets whose value actually changes write a ledger row.
+ */
+export async function setCreditBalances(
+  tenantId: string,
+  targets: { balanceCents?: number; expressBalanceCents?: number; dailyCapCents?: number | null },
+  reason: string,
+  operatorId: string,
+) {
+  const standard = targets.balanceCents === undefined ? undefined : Math.trunc(targets.balanceCents);
+  const express = targets.expressBalanceCents === undefined ? undefined : Math.trunc(targets.expressBalanceCents);
+  const hasCap = targets.dailyCapCents !== undefined;
+  if (standard === undefined && express === undefined && !hasCap) throw new CatalogHttpError(400, '请填写要调整的积分余额或每日上限');
+  if (standard !== undefined && (!Number.isSafeInteger(standard) || standard < 0)) throw new CatalogHttpError(400, '经典通道积分必须是不小于 0 的整数');
+  if (express !== undefined && (!Number.isSafeInteger(express) || express < 0)) throw new CatalogHttpError(400, '极速通道积分必须是不小于 0 的整数');
+  if (targets.dailyCapCents !== undefined && targets.dailyCapCents !== null && (!Number.isSafeInteger(targets.dailyCapCents) || targets.dailyCapCents < 0)) {
+    throw new CatalogHttpError(400, '每日消费上限必须是不小于 0 的整数');
+  }
+  return catalogTransaction(async raw => {
+    const client = raw as Client;
+    const found = await client.query(
+      'SELECT balance_cents, held_cents, express_balance_cents, express_held_cents FROM credit_accounts WHERE tenant_id=$1 FOR UPDATE',
+      [tenantId]);
+    if (!found.rowCount) throw new CatalogHttpError(404, '账号缺少积分账户');
+    const cur = found.rows[0] as {
+      balance_cents: string; held_cents: string; express_balance_cents: string; express_held_cents: string;
+    };
+    const nextStandard = standard ?? Number(cur.balance_cents);
+    const nextExpress = express ?? Number(cur.express_balance_cents);
+    const deltaCents = nextStandard - Number(cur.balance_cents);
+    const expressDeltaCents = nextExpress - Number(cur.express_balance_cents);
+    if ((deltaCents !== 0 || expressDeltaCents !== 0) && !reason.trim()) throw new CatalogHttpError(400, '请填写调整原因');
+    let row = cur;
+    if (deltaCents !== 0 || expressDeltaCents !== 0) {
+      const updated = await client.query(
+        `UPDATE credit_accounts SET balance_cents = $2, express_balance_cents = $3, updated_at = now()
+          WHERE tenant_id = $1
+          RETURNING balance_cents, held_cents, express_balance_cents, express_held_cents`,
+        [tenantId, nextStandard, nextExpress]);
+      row = updated.rows[0] as typeof cur;
+      if (deltaCents !== 0) {
+        await writeLedger(client, {
+          tenantId, wallet: 'standard', kind: deltaCents > 0 ? 'grant' : 'adjust', amountCents: deltaCents,
+          balanceAfter: Number(row.balance_cents), heldAfter: Number(row.held_cents),
+          reason: reason.trim(), operatorId,
+        });
+      }
+      if (expressDeltaCents !== 0) {
+        await writeLedger(client, {
+          tenantId, wallet: 'express', kind: expressDeltaCents > 0 ? 'grant' : 'adjust', amountCents: expressDeltaCents,
+          balanceAfter: Number(row.express_balance_cents), heldAfter: Number(row.express_held_cents),
+          reason: reason.trim(), operatorId,
+        });
+      }
+    }
+    if (hasCap) {
+      await client.query('UPDATE tenants SET daily_spend_cap_cents = $2 WHERE id = $1', [tenantId, targets.dailyCapCents]);
+    }
+    return {
+      balanceCents: Number(row.balance_cents), deltaCents,
+      expressBalanceCents: Number(row.express_balance_cents), expressDeltaCents,
+    };
   });
 }
 
 export async function creditBalance(tenantId: string) {
   const found = await catalogDatabase().query(
-    'SELECT balance_cents, held_cents FROM credit_accounts WHERE tenant_id=$1', [tenantId]);
+    'SELECT balance_cents, held_cents, express_balance_cents, express_held_cents FROM credit_accounts WHERE tenant_id=$1', [tenantId]);
   if (!found.rowCount) throw new CatalogHttpError(404, '账号缺少积分账户');
-  const row = found.rows[0] as { balance_cents: string; held_cents: string };
-  return { balanceCents: Number(row.balance_cents), heldCents: Number(row.held_cents) };
+  const row = found.rows[0] as {
+    balance_cents: string; held_cents: string; express_balance_cents: string; express_held_cents: string;
+  };
+  return {
+    balanceCents: Number(row.balance_cents),
+    heldCents: Number(row.held_cents),
+    expressBalanceCents: Number(row.express_balance_cents),
+    expressHeldCents: Number(row.express_held_cents),
+  };
 }
 
 /** Holds nobody resolved. Their work is over, so the receipts decide the outcome. */
 export async function openHolds(olderThanMinutes = 120, limit = 100) {
   const rows = await catalogDatabase().query(
-    `SELECT id, tenant_id, kind, job_ref, amount_cents, state, created_at
+    `SELECT id, tenant_id, kind, job_ref, amount_cents, confirmed_cents, unknown_cents, state, wallet, created_at
        FROM credit_holds
       WHERE state IN ('held','disputed') AND created_at < now() - ($1 || ' minutes')::interval
       ORDER BY created_at LIMIT $2`, [String(olderThanMinutes), limit]);
   return rows.rows.map(row => ({
     id: row.id as string, tenantId: row.tenant_id as string, kind: row.kind as HoldKind,
     jobRef: row.job_ref as string, amountCents: Number(row.amount_cents),
-    state: row.state as 'held' | 'disputed', createdAt: row.created_at as Date,
+    confirmedCents: Number(row.confirmed_cents ?? 0), unknownCents: Number(row.unknown_cents ?? 0),
+    state: row.state as 'held' | 'disputed', wallet: (row.wallet ?? 'standard') as CreditWallet,
+    createdAt: row.created_at as Date,
+  }));
+}
+
+/** Disputed holds awaiting human adjudication, filtered in SQL so queued `held` rows never mask them. */
+export async function disputedHolds(limit = 200) {
+  const rows = await catalogDatabase().query(
+    `SELECT id, tenant_id, kind, job_ref, amount_cents, confirmed_cents, unknown_cents, state, wallet, created_at
+       FROM credit_holds
+      WHERE state = 'disputed'
+      ORDER BY disputed_at DESC NULLS LAST, created_at DESC LIMIT $1`, [limit]);
+  return rows.rows.map(row => ({
+    id: row.id as string, tenantId: row.tenant_id as string, kind: row.kind as HoldKind,
+    jobRef: row.job_ref as string, amountCents: Number(row.amount_cents),
+    confirmedCents: Number(row.confirmed_cents ?? 0), unknownCents: Number(row.unknown_cents ?? 0),
+    state: row.state as 'disputed', wallet: (row.wallet ?? 'standard') as CreditWallet,
+    createdAt: row.created_at as Date,
   }));
 }

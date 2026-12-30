@@ -16,7 +16,7 @@ export async function userPages(userId: string): Promise<AppPage[]> {
   return pagesOf(found.rows[0] as AccessRow);
 }
 
-/** 图稿生成's 出图通道: cliproxy is 新通道 (Codex relay), evolink 原通道 (lib/client/saas-workbench.ts). */
+/** 图稿生成's 出图通道: cliproxy is 经典通道 (Codex relay), evolink 极速通道 (lib/client/saas-workbench.ts). */
 export const ARTWORK_ROUTES = ['cliproxy', 'evolink'] as const;
 export type ArtworkRoute = (typeof ARTWORK_ROUTES)[number];
 

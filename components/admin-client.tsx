@@ -7,21 +7,23 @@ import { APP_PAGES } from '@/lib/app-pages';
 import { sizeText, storageLevel, UNLIMITED_BYTES } from '@/lib/storage-status';
 
 type Role = 'admin' | 'editor' | 'viewer';
+type Wallet = 'standard' | 'express';
 type Account = {
   id: string; displayName: string; email: string; identities: { kind: string; identifier: string }[];
   role: Role; disabled: boolean; createdAt: string; lastLoginAt: string | null;
   note: string; allowedPages: string[] | null; pages: string[];
   tenant: { id: string; name: string; internal: boolean; exempt: boolean; members: number };
-  balanceCents: number; heldCents: number; spentCents: number; spendByPage: Record<string, number>;
+  balanceCents: number; heldCents: number; expressBalanceCents: number; expressHeldCents: number;
+  spentCents: number; spendByPage: Record<string, number>;
   dailyCapCents: number | null;
   storage: { bytesUsed: number; storageQuotaBytes: number };
   artworkRoute: 'cliproxy' | 'evolink' | null;
 };
 type Price = { action: string; costMicroCents: number; multiplierMilli: number; effectiveFrom: string; uses30d: number };
-type Dispute = { id: string; tenantId: string; kind: string; jobRef: string; amountCents: number; createdAt: string };
+type Dispute = { id: string; tenantId: string; kind: string; jobRef: string; wallet: Wallet; amountCents: number; confirmedCents: number; unknownCents: number; createdAt: string };
 type Detail = {
-  charges: { id: string; page: string; jobRef: string; state: string; exempt: boolean; heldCents: number; settledCents: number | null; createdAt: string }[];
-  adjustments: { amountCents: number; balanceAfter: number; reason: string; operator: string | null; createdAt: string }[];
+  charges: { id: string; page: string; jobRef: string; state: string; wallet: Wallet; exempt: boolean; heldCents: number; settledCents: number | null; createdAt: string }[];
+  adjustments: { wallet: Wallet; amountCents: number; balanceAfter: number; reason: string; operator: string | null; createdAt: string }[];
 };
 
 const TABS = [['spend', '账号明细'], ['access', '权限'], ['users', '用户管理'], ['prices', '价目表'], ['disputes', '待裁定']] as const;
@@ -30,7 +32,8 @@ const RANGES = [['7d', '近 7 天'], ['30d', '近 30 天'], ['month', '本月'],
 type Range = (typeof RANGES)[number][0];
 const ROLES: [Role, string][] = [['admin', '管理员'], ['editor', '普通'], ['viewer', '只看']];
 // 图稿生成's 出图通道 per account: '' leaves both on the page for the account to pick.
-const ARTWORK_ROUTES = [['', '两个都给，自己选'], ['cliproxy', '只用新通道'], ['evolink', '只用原通道']] as const;
+const ARTWORK_ROUTES = [['', '两个都给，自己选'], ['cliproxy', '只用经典通道'], ['evolink', '只用极速通道']] as const;
+const WALLET_LABEL: Record<Wallet, string> = { standard: '经典/通用', express: '极速通道' };
 // Pages that can carry a charge; the rest never spend credits.
 const SPEND_PAGES = [['/artwork-studio', '图稿生成'], ['/listing-images', '电商主图'], ['/garment-mockup', '成衣效果图（已下线）'], ['/batch', '批量生成（已下线）'], ['other', '其他']] as const;
 // Columns for retired pages only show while the chosen period still has charges from them.
@@ -39,7 +42,7 @@ const PAGE_LABEL: Record<string, string> = Object.fromEntries([...APP_PAGES.map(
 // What each billed action is, where it happens and who supplies it.
 const ACTIONS: { action: string; label: string; where: string; supplier: string; free?: boolean }[] = [
   { action: 'analyze', label: '理解需求', where: '批量生成 / 图稿生成', supplier: 'EvoLink gpt-6-sol' },
-  { action: 'generate', label: '生成图稿', where: '批量生成 / 图稿生成', supplier: 'EvoLink Sunburst' },
+  { action: 'generate', label: '生成图稿（经典基价；极速通道自动 ×1.5）', where: '批量生成 / 图稿生成', supplier: '经典 CLIProxy / 极速 EvoLink' },
   { action: 'enhance', label: '增强', where: '批量生成 / 图稿生成', supplier: 'MediaKit' },
   { action: 'cutout', label: '抠图·精细', where: '批量 / 图稿；成衣“图形”模式', supplier: '美图' },
   { action: 'cutout_standard', label: '抠图·标准', where: '成衣效果图', supplier: '火山显著性分割' },
@@ -182,7 +185,17 @@ export function AdminClient() {
     void update(account, { allowedPages: next });
   };
 
-  const total = shown.reduce((sum, account) => sum + account.spentCents, 0);
+  // Multiple members sharing one tenant share one wallet; deduplicate by tenantId so the total isn't double-counted.
+  const total = useMemo(() => {
+    const seen = new Set<string>();
+    let sum = 0;
+    for (const account of shown) {
+      if (seen.has(account.tenant.id)) continue;
+      seen.add(account.tenant.id);
+      sum += account.spentCents;
+    }
+    return sum;
+  }, [shown]);
   const spendColumns = SPEND_PAGES.filter(([key]) => !RETIRED_SPEND.has(key) || shown.some(account => account.spendByPage[key]));
 
   return (
@@ -240,17 +253,30 @@ export function AdminClient() {
                       <small>{loginName(account)}{account.note && ` · ${account.note}`}</small>
                     </td>
                     <td className="right">
-                      {account.tenant.exempt ? '内部免计费' : <>{credits(account.balanceCents)}<small>{yuan(account.balanceCents)}</small><small>每日上限 {account.dailyCapCents === null ? '不限' : credits(account.dailyCapCents)}</small></>}
+                      {account.tenant.exempt ? '内部免计费' : (
+                        <>
+                          <div>经典 <b>{credits(account.balanceCents)}</b><small>{yuan(account.balanceCents)}</small></div>
+                          <div className="admin-express-bal">极速 <b>{credits(account.expressBalanceCents)}</b><small>{yuan(account.expressBalanceCents)}</small></div>
+                          <small>每日上限 {account.dailyCapCents === null ? '不限' : credits(account.dailyCapCents)}</small>
+                        </>
+                      )}
                     </td>
-                    <td className="right held">{account.heldCents ? credits(account.heldCents) : '—'}</td>
+                    <td className="right held">
+                      {account.heldCents || account.expressHeldCents ? (
+                        <>
+                          {account.heldCents ? <div>经典 {credits(account.heldCents)}</div> : null}
+                          {account.expressHeldCents ? <div>极速 {credits(account.expressHeldCents)}</div> : null}
+                        </>
+                      ) : '—'}
+                    </td>
                     <td className="right">
                       {account.storage.storageQuotaBytes >= UNLIMITED_BYTES ? <>{sizeText(account.storage.bytesUsed)}<small>不限</small></>
                         : <><span className={`admin-storage ${storageLevel(account.storage)}`}>{sizeText(account.storage.bytesUsed)}</span><small>共 {sizeText(account.storage.storageQuotaBytes)}</small></>}
                     </td>
-                    <td className="right"><b>{credits(account.spentCents)}</b><small>{yuan(account.spentCents)}</small></td>
+                    <td className="right"><b>{credits(account.spentCents)}</b><small>{yuan(account.spentCents)}{account.tenant.members > 1 ? ' · 共用钱包' : ''}</small></td>
                     {spendColumns.map(([key]) => <td key={key} className="right">{account.spendByPage[key] ? credits(account.spendByPage[key]) : '—'}</td>)}
                     <td className="nowrap">
-                      {!account.tenant.exempt && <button className="button" disabled={busy} onClick={() => setSetting(account)}>设置积分</button>}
+                      {!account.tenant.exempt && <button className="button" disabled={busy} onClick={() => setSetting(account)}>充值 / 设积分</button>}
                       {account.storage.storageQuotaBytes < UNLIMITED_BYTES && <button className="button" disabled={busy} onClick={() => setSizing(account)}>设置空间</button>}
                       <button className="button" onClick={() => void openDetail(account)}>明细</button>
                       {enterButton(account)}
@@ -373,7 +399,12 @@ export function AdminClient() {
                         <input className="admin-cost" inputMode="decimal" value={costs[item.action] ?? ''}
                           onChange={event => setCosts(previous => ({ ...previous, [item.action]: event.target.value.replace(/[^\d.]/gu, '') }))} />
                       </td>
-                      <td className="right"><b>{Number.isFinite(userCredits) ? userCredits : '—'}</b></td>
+                      <td className="right">
+                        <b>{Number.isFinite(userCredits) ? userCredits : '—'}</b>
+                        {item.action === 'generate' && Number.isFinite(userCredits) && (
+                          <small>极速 ≈ {Math.ceil(userCredits * 15) / 10}</small>
+                        )}
+                      </td>
                       <td className="right">{current?.uses30d ?? 0}</td>
                       <td className="nowrap">{when(current?.effectiveFrom ?? null)}</td>
                     </tr>
@@ -403,21 +434,27 @@ export function AdminClient() {
             </p>
             {disputes.length === 0 ? <p className="muted-note">当前没有待裁定的冻结。</p> : (
               <table>
-                <thead><tr><th>发生时间</th><th>账号</th><th>任务</th><th>类型</th><th className="right">冻结</th><th>裁定</th></tr></thead>
+                <thead><tr><th>发生时间</th><th>账号</th><th>任务</th><th>类型</th><th>账户</th><th className="right">冻结</th><th className="right">已确认 / 未知</th><th>裁定</th></tr></thead>
                 <tbody>
-                  {disputes.map(dispute => (
-                    <tr key={dispute.id}>
-                      <td>{when(dispute.createdAt)}</td>
-                      <td>{accounts.filter(account => account.tenant.id === dispute.tenantId).map(account => account.displayName).join('、') || '—'}</td>
-                      <td>{dispute.jobRef}</td>
-                      <td>{dispute.kind}</td>
-                      <td className="right">{dispute.amountCents}</td>
-                      <td>
-                        <button className="button" disabled={busy} onClick={() => void run(() => postJson('/api/admin/adjudicate', { holdId: dispute.id, tenantId: dispute.tenantId, decision: 'charge' }))}>收费</button>
-                        <button className="button" disabled={busy} onClick={() => void run(() => postJson('/api/admin/adjudicate', { holdId: dispute.id, tenantId: dispute.tenantId, decision: 'refund' }))}>退回</button>
-                      </td>
-                    </tr>
-                  ))}
+                  {disputes.map(dispute => {
+                    const chargeCents = Math.min(dispute.confirmedCents + dispute.unknownCents, dispute.amountCents);
+                    const refundKeepCents = Math.min(dispute.confirmedCents, dispute.amountCents);
+                    return (
+                      <tr key={dispute.id}>
+                        <td>{when(dispute.createdAt)}</td>
+                        <td>{accounts.filter(account => account.tenant.id === dispute.tenantId).map(account => account.displayName).join('、') || '—'}</td>
+                        <td>{dispute.jobRef}</td>
+                        <td>{dispute.kind}</td>
+                        <td>{WALLET_LABEL[dispute.wallet ?? 'standard']}</td>
+                        <td className="right">{dispute.amountCents}</td>
+                        <td className="right">{dispute.confirmedCents} / {dispute.unknownCents}</td>
+                        <td className="nowrap">
+                          <button className="button" disabled={busy} onClick={() => void run(() => postJson('/api/admin/adjudicate', { holdId: dispute.id, tenantId: dispute.tenantId, decision: 'charge' }))}>收费（扣 {chargeCents}）</button>
+                          <button className="button" disabled={busy} onClick={() => void run(() => postJson('/api/admin/adjudicate', { holdId: dispute.id, tenantId: dispute.tenantId, decision: 'refund' }))}>退回未知（扣 {refundKeepCents}）</button>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             )}
@@ -426,11 +463,14 @@ export function AdminClient() {
 
         {setting && (
           <SetBalance account={setting} busy={busy} onClose={() => setSetting(null)}
-            onSubmit={(balanceCents, reason, dailyCapCents) => run(async () => {
-              if (balanceCents !== setting.balanceCents) await postJson('/api/admin/balance', { tenantId: setting.tenant.id, balanceCents, reason });
-              if (dailyCapCents !== setting.dailyCapCents) await postJson(`/api/admin/accounts/${setting.id}`, { dailyCapCents });
-              setSetting(null);
-            })} />
+            onSubmit={async payload => {
+              setBusy(true);
+              try {
+                await postJson('/api/admin/balance', { tenantId: setting.tenant.id, ...payload });
+                await load();
+                setSetting(null);
+              } finally { setBusy(false); }
+            }} />
         )}
 
         {sizing && (
@@ -450,10 +490,11 @@ export function AdminClient() {
                   <h3>人工调整</h3>
                   {viewing.detail.adjustments.length === 0 ? <p className="muted-note">没有人工调整记录。</p> : (
                     <table>
-                      <thead><tr><th>时间</th><th className="right">变动</th><th className="right">调整后</th><th>原因</th><th>操作人</th></tr></thead>
-                      <tbody>{viewing.detail.adjustments.map(item => (
-                        <tr key={item.createdAt + item.amountCents}>
+                      <thead><tr><th>时间</th><th>账户</th><th className="right">变动</th><th className="right">调整后</th><th>原因</th><th>操作人</th></tr></thead>
+                      <tbody>{viewing.detail.adjustments.map((item, idx) => (
+                        <tr key={`${item.createdAt}-${item.wallet}-${item.amountCents}-${idx}`}>
                           <td className="nowrap">{when(item.createdAt)}</td>
+                          <td>{WALLET_LABEL[item.wallet ?? 'standard']}</td>
                           <td className="right">{item.amountCents > 0 ? '+' : ''}{credits(item.amountCents)}</td>
                           <td className="right">{credits(item.balanceAfter)}</td>
                           <td>{item.reason}</td><td>{item.operator ?? '—'}</td>
@@ -464,11 +505,12 @@ export function AdminClient() {
                   <h3>使用扣费（最近 200 笔）</h3>
                   {viewing.detail.charges.length === 0 ? <p className="muted-note">还没有扣费记录。</p> : (
                     <table>
-                      <thead><tr><th>时间</th><th>页面</th><th>任务</th><th>状态</th><th className="right">实扣</th></tr></thead>
+                      <thead><tr><th>时间</th><th>页面</th><th>账户</th><th>任务</th><th>状态</th><th className="right">实扣</th></tr></thead>
                       <tbody>{viewing.detail.charges.map(charge => (
                         <tr key={charge.id}>
                           <td className="nowrap">{when(charge.createdAt)}</td>
                           <td>{PAGE_LABEL[charge.page] ?? charge.page}</td>
+                          <td>{WALLET_LABEL[charge.wallet ?? 'standard']}</td>
                           <td><small>{charge.jobRef}</small></td>
                           <td>{charge.exempt ? '免计费' : STATE_LABEL[charge.state] ?? charge.state}</td>
                           <td className="right">{charge.exempt ? '—' : charge.settledCents ?? `冻结 ${charge.heldCents}`}</td>
@@ -520,53 +562,193 @@ function SetStorage({ account, busy, onClose, onSubmit }: {
   );
 }
 
+const MAX_CENTS = 100_000_000;
+
+/** Strict exact-integer parser: no silent stripping of decimals/signs and no float rounding drift. */
+function parseStrictCents(raw: string, unit: 'yuan' | 'credits', allowEmpty: boolean): { ok: true; value: number | null } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return allowEmpty ? { ok: true, value: null } : { ok: false, error: '请填写金额' };
+  if (unit === 'credits') {
+    if (!/^\d+$/u.test(trimmed)) return { ok: false, error: '积分只支持非负整数' };
+    const value = Number(trimmed);
+    if (!Number.isSafeInteger(value) || value > MAX_CENTS) return { ok: false, error: `不能超过 ${MAX_CENTS.toLocaleString('zh-CN')} 积分` };
+    return { ok: true, value };
+  }
+  if (!/^\d+(?:\.\d{1,2})?$/u.test(trimmed)) return { ok: false, error: '金额只支持非负数，最多两位小数' };
+  const [whole, frac = ''] = trimmed.split('.');
+  const cents = Number(whole) * 100 + Number(frac.padEnd(2, '0'));
+  if (!Number.isSafeInteger(cents) || cents > MAX_CENTS) return { ok: false, error: `不能超过 ¥${(MAX_CENTS / 100).toLocaleString('zh-CN')}` };
+  return { ok: true, value: cents };
+}
+
+function parseStrictCap(raw: string): { ok: true; value: number | null } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, value: null };
+  if (!/^\d+$/u.test(trimmed)) return { ok: false, error: '每日上限只支持非负整数（留空表示不限）' };
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value > MAX_CENTS) return { ok: false, error: `每日上限不能超过 ${MAX_CENTS.toLocaleString('zh-CN')} 积分` };
+  return { ok: true, value };
+}
+
+function formatCentsForUnit(cents: number, unit: 'yuan' | 'credits') {
+  if (unit === 'credits') return String(cents);
+  const whole = Math.floor(cents / 100);
+  const frac = cents % 100;
+  return frac === 0 ? String(whole) : `${whole}.${String(frac).padStart(2, '0')}`.replace(/0$/u, '');
+}
+
+type BalanceSubmitPayload =
+  | { mode: 'topup'; balanceDeltaCents?: number; expressDeltaCents?: number; dailyCapCents?: number | null; reason?: string }
+  | { mode: 'set'; balanceCents?: number; expressBalanceCents?: number; dailyCapCents?: number | null; reason?: string };
+
 function SetBalance({ account, busy, onClose, onSubmit }: {
-  account: Account; busy: boolean; onClose: () => void; onSubmit: (balanceCents: number, reason: string, dailyCapCents: number | null) => Promise<void>;
+  account: Account; busy: boolean; onClose: () => void;
+  onSubmit: (payload: BalanceSubmitPayload) => Promise<void>;
 }) {
-  const [cap, setCap] = useState(account.dailyCapCents === null ? '' : String(account.dailyCapCents));
-  const capCents = cap.trim() ? Number(cap) : null;
-  const capChanged = capCents !== account.dailyCapCents;
+  const [mode, setMode] = useState<'topup' | 'set'>('topup');
   const [unit, setUnit] = useState<'yuan' | 'credits'>('yuan');
-  const [value, setValue] = useState('50');
-  const [reason, setReason] = useState('测试额度');
-  const number = Number(value);
-  const target = value.trim() && Number.isFinite(number) && number >= 0 ? Math.round(unit === 'yuan' ? number * 100 : number) : null;
-  const delta = target === null ? 0 : target - account.balanceCents;
+  const [cap, setCap] = useState(account.dailyCapCents === null ? '' : String(account.dailyCapCents));
+  const [standardInput, setStandardInput] = useState('');
+  const [expressInput, setExpressInput] = useState('');
+  const [reason, setReason] = useState('充值额度');
+  const [modalError, setModalError] = useState('');
+
+  const switchMode = (nextMode: 'topup' | 'set') => {
+    if (nextMode === mode) return;
+    setMode(nextMode);
+    setModalError('');
+    if (nextMode === 'topup') {
+      setStandardInput('');
+      setExpressInput('');
+      setReason('充值额度');
+    } else {
+      setStandardInput(formatCentsForUnit(account.balanceCents, unit));
+      setExpressInput(formatCentsForUnit(account.expressBalanceCents, unit));
+      setReason('调整余额');
+    }
+  };
+  const switchUnit = (nextUnit: 'yuan' | 'credits') => {
+    if (nextUnit === unit) return;
+    const stdParsed = parseStrictCents(standardInput, unit, true);
+    const expParsed = parseStrictCents(expressInput, unit, true);
+    setUnit(nextUnit);
+    setModalError('');
+    if (stdParsed.ok && stdParsed.value !== null) setStandardInput(formatCentsForUnit(stdParsed.value, nextUnit));
+    if (expParsed.ok && expParsed.value !== null) setExpressInput(formatCentsForUnit(expParsed.value, nextUnit));
+  };
+
+  const stdParsed = parseStrictCents(standardInput, unit, mode === 'topup');
+  const expParsed = parseStrictCents(expressInput, unit, mode === 'topup');
+  const capParsed = parseStrictCap(cap);
+
+  const stdCents = stdParsed.ok ? stdParsed.value : null;
+  const expCents = expParsed.ok ? expParsed.value : null;
+  const capCents = capParsed.ok ? capParsed.value : account.dailyCapCents;
+  const capChanged = capParsed.ok && capCents !== account.dailyCapCents;
+
+  const standardDelta = mode === 'topup'
+    ? (stdCents ?? 0)
+    : (stdCents === null ? 0 : stdCents - account.balanceCents);
+  const expressDelta = mode === 'topup'
+    ? (expCents ?? 0)
+    : (expCents === null ? 0 : expCents - account.expressBalanceCents);
+  const balanceChanged = standardDelta !== 0 || expressDelta !== 0;
+
+  const previewStandard = mode === 'topup' ? account.balanceCents + standardDelta : stdCents;
+  const previewExpress = mode === 'topup' ? account.expressBalanceCents + expressDelta : expCents;
+  const overflowError = (previewStandard !== null && previewStandard > MAX_CENTS) || (previewExpress !== null && previewExpress > MAX_CENTS)
+    ? `充值后余额不能超过 ${MAX_CENTS.toLocaleString('zh-CN')} 积分`
+    : '';
+
+  const canSubmit = !busy && stdParsed.ok && expParsed.ok && capParsed.ok && !overflowError
+    && (balanceChanged || capChanged) && (!balanceChanged || Boolean(reason.trim()));
+
+  const handleSubmit = async () => {
+    setModalError('');
+    try {
+      if (mode === 'topup') {
+        await onSubmit({
+          mode: 'topup',
+          ...(standardDelta > 0 ? { balanceDeltaCents: standardDelta } : {}),
+          ...(expressDelta > 0 ? { expressDeltaCents: expressDelta } : {}),
+          ...(capChanged ? { dailyCapCents: capCents } : {}),
+          ...(balanceChanged ? { reason: reason.trim() } : {}),
+        });
+      } else {
+        await onSubmit({
+          mode: 'set',
+          ...(standardDelta !== 0 && stdCents !== null ? { balanceCents: stdCents } : {}),
+          ...(expressDelta !== 0 && expCents !== null ? { expressBalanceCents: expCents } : {}),
+          ...(capChanged ? { dailyCapCents: capCents } : {}),
+          ...(balanceChanged ? { reason: reason.trim() } : {}),
+        });
+      }
+    } catch (submitError) {
+      setModalError(submitError instanceof Error ? submitError.message : String(submitError));
+    }
+  };
+
   return (
     <div className="admin-modal" role="dialog" aria-modal="true">
       <div>
-        <h2>设置积分</h2>
+        <h2>充值 / 设置积分</h2>
         <p className="muted-note">
-          <b>{account.displayName}</b> 当前余额 {credits(account.balanceCents)} 积分（{yuan(account.balanceCents)}）
-          {account.heldCents > 0 && `，另有 ${credits(account.heldCents)} 积分冻结中，不受影响`}
-          {account.tenant.members > 1 && `。注意：该钱包由 ${account.tenant.members} 人共用`}
+          <b>{account.displayName}</b>
+          {account.tenant.members > 1 && `（${account.tenant.members} 人共用钱包）`}
+          <br />
+          经典/通用余额：<b>{credits(account.balanceCents)}</b> 积分（{yuan(account.balanceCents)}）
+          {account.heldCents > 0 && `，冻结 ${credits(account.heldCents)}`}
+          <br />
+          极速通道余额：<b>{credits(account.expressBalanceCents)}</b> 积分（{yuan(account.expressBalanceCents)}）
+          {account.expressHeldCents > 0 && `，冻结 ${credits(account.expressHeldCents)}`}
         </p>
-        <div className="admin-unit" role="radiogroup">
-          <button type="button" className={unit === 'yuan' ? 'active' : ''} onClick={() => setUnit('yuan')}>按金额（元）</button>
-          <button type="button" className={unit === 'credits' ? 'active' : ''} onClick={() => setUnit('credits')}>按积分</button>
+        {modalError && <p className="login-error" role="alert">{modalError}</p>}
+        <div className="admin-unit" role="radiogroup" aria-label="操作方式">
+          <button type="button" className={mode === 'topup' ? 'active' : ''} onClick={() => switchMode('topup')}>按通道充值（增加）</button>
+          <button type="button" className={mode === 'set' ? 'active' : ''} onClick={() => switchMode('set')}>设为指定余额</button>
+        </div>
+        <div className="admin-unit" role="radiogroup" aria-label="输入单位">
+          <button type="button" className={unit === 'yuan' ? 'active' : ''} onClick={() => switchUnit('yuan')}>按金额（元）</button>
+          <button type="button" className={unit === 'credits' ? 'active' : ''} onClick={() => switchUnit('credits')}>按积分</button>
         </div>
         <label className="login-field">
-          <span>余额改为</span>
-          <input inputMode="decimal" value={value} onChange={event => setValue(event.target.value.replace(unit === 'yuan' ? /[^\d.]/gu : /\D/gu, ''))} />
+          <span>{mode === 'topup' ? `经典通道充值（${unit === 'yuan' ? '元' : '积分'}，留空不充）` : `经典通道余额改为（${unit === 'yuan' ? '元' : '积分'}）`}</span>
+          <input inputMode={unit === 'yuan' ? 'decimal' : 'numeric'} placeholder={mode === 'topup' ? '0' : ''}
+            value={standardInput} onChange={event => { setStandardInput(event.target.value); setModalError(''); }} />
         </label>
-        {target !== null && (
-          <p className="muted-note">
-            = <b>{credits(target)} 积分</b>（{yuan(target)}）。
-            {delta === 0 ? '和现在一样。' : `相当于${delta > 0 ? '增加' : '减少'} ${credits(Math.abs(delta))} 积分。`}
-          </p>
-        )}
+        {!stdParsed.ok ? <p className="login-error" role="alert">{stdParsed.error}</p>
+          : previewStandard !== null && standardDelta !== 0 && (
+            <p className="muted-note">
+              经典通道：{standardDelta > 0 ? `+${credits(standardDelta)}` : credits(standardDelta)} 积分
+              {mode === 'topup' ? `（按当前参考约 ${credits(previewStandard)} 积分 / ${yuan(previewStandard)}，以服务器实时累加为准）` : ` → 调整后 ${credits(previewStandard)} 积分（${yuan(previewStandard)}）`}
+            </p>
+          )}
+        <label className="login-field">
+          <span>{mode === 'topup' ? `极速通道充值（${unit === 'yuan' ? '元' : '积分'}，留空不充）` : `极速通道余额改为（${unit === 'yuan' ? '元' : '积分'}）`}</span>
+          <input inputMode={unit === 'yuan' ? 'decimal' : 'numeric'} placeholder={mode === 'topup' ? '0' : ''}
+            value={expressInput} onChange={event => { setExpressInput(event.target.value); setModalError(''); }} />
+        </label>
+        {!expParsed.ok ? <p className="login-error" role="alert">{expParsed.error}</p>
+          : previewExpress !== null && expressDelta !== 0 && (
+            <p className="muted-note">
+              极速通道：{expressDelta > 0 ? `+${credits(expressDelta)}` : credits(expressDelta)} 积分
+              {mode === 'topup' ? `（按当前参考约 ${credits(previewExpress)} 积分 / ${yuan(previewExpress)}，以服务器实时累加为准）` : ` → 调整后 ${credits(previewExpress)} 积分（${yuan(previewExpress)}）`}
+            </p>
+          )}
+        {overflowError && <p className="login-error" role="alert">{overflowError}</p>}
         <label className="login-field">
           <span>原因（写入流水）</span>
-          <input value={reason} onChange={event => setReason(event.target.value)} />
+          <input value={reason} onChange={event => { setReason(event.target.value); setModalError(''); }} />
         </label>
         <label className="login-field">
           <span>每日消费上限（积分，留空 = 不限）</span>
-          <input inputMode="numeric" value={cap} placeholder="不限" onChange={event => setCap(event.target.value.replace(/\D/gu, ''))} />
+          <input inputMode="numeric" value={cap} placeholder="不限" onChange={event => { setCap(event.target.value); setModalError(''); }} />
         </label>
-        <p className="muted-note">按北京时间每天 0 点重置。{capCents !== null && `${credits(capCents)} 积分 ≈ ${yuan(capCents)}/天。`}</p>
+        {!capParsed.ok ? <p className="login-error" role="alert">{capParsed.error}</p>
+          : <p className="muted-note">按北京时间每天 0 点重置。{capCents !== null && `${credits(capCents)} 积分 ≈ ${yuan(capCents)}/天。`}</p>}
         <div className="admin-modal-actions">
           <button className="button" onClick={onClose}>取消</button>
-          <button className="button primary" disabled={busy || target === null || (delta === 0 && !capChanged) || (delta !== 0 && !reason.trim())} onClick={() => void onSubmit(target!, reason, capCents)}>确认</button>
+          <button className="button primary" disabled={!canSubmit} onClick={() => void handleSubmit()}>确认</button>
         </div>
       </div>
     </div>

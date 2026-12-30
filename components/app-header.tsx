@@ -38,8 +38,8 @@ export function AppHeader({ beforeLogout }: { beforeLogout?: () => Promise<boole
   const session = useProjectSession();
   const [account, setAccount] = useState<{
     user: { displayName: string; email?: string; role: string };
-    balance: { balanceCents: number; heldCents: number };
-    tenant: { internal: boolean };
+    balance: { balanceCents: number; heldCents: number; expressBalanceCents: number; expressHeldCents: number };
+    tenant: { internal: boolean; exempt?: boolean };
     pages: string[];
     enteredBy: { displayName: string } | null;
     quota: StorageUsage;
@@ -103,17 +103,22 @@ export function AppHeader({ beforeLogout }: { beforeLogout?: () => Promise<boole
             <button type="button" disabled={returning} onClick={() => void returnToAdmin()}>{returning ? "正在返回…" : "返回管理员"}</button>
           </div>
         )}
-        <div className="product-header__credit">
-          <span className="product-header__muted">积分</span>
-          <b>
-            {account
-              ? account.tenant.internal
-                ? "内部免计费"
-                : account.balance.balanceCents.toLocaleString()
-              : "—"}
-          </b>
-          {account && !account.tenant.internal && (
-            <span className="product-header__held">冻结 {account.balance.heldCents}</span>
+        <div className="product-header__credit" title={account && !(account.tenant.exempt ?? account.tenant.internal) ? `经典/通用余额 ${account.balance.balanceCents.toLocaleString()}（冻结 ${account.balance.heldCents}）· 极速通道余额 ${account.balance.expressBalanceCents.toLocaleString()}（冻结 ${account.balance.expressHeldCents}）` : undefined}>
+          {account && !(account.tenant.exempt ?? account.tenant.internal) ? (
+            <>
+              <span className="product-header__muted">经典</span>
+              <b>{account.balance.balanceCents.toLocaleString()}</b>
+              <span className="product-header__muted">极速</span>
+              <b>{account.balance.expressBalanceCents.toLocaleString()}</b>
+              {(account.balance.heldCents + account.balance.expressHeldCents) > 0 && (
+                <span className="product-header__held">冻结 {account.balance.heldCents + account.balance.expressHeldCents}</span>
+              )}
+            </>
+          ) : (
+            <>
+              <span className="product-header__muted">积分</span>
+              <b>{account ? "内部免计费" : "—"}</b>
+            </>
           )}
         </div>
         {storage.usage && storage.usage.storageQuotaBytes < UNLIMITED_BYTES && (
@@ -134,7 +139,14 @@ export function AppHeader({ beforeLogout }: { beforeLogout?: () => Promise<boole
           {menuOpen && session.user && (
             <div className="product-header__menu" role="menu">
               {account?.user.email && <span className="product-header__menu-email">{account.user.email}</span>}
-              {account && <span className="product-header__menu-credit"><span>积分</span><b>{account.tenant.internal ? "内部免计费" : account.balance.balanceCents.toLocaleString()}</b></span>}
+              {account && ((account.tenant.exempt ?? account.tenant.internal) ? (
+                <span className="product-header__menu-credit"><span>积分</span><b>内部免计费</b></span>
+              ) : (
+                <>
+                  <span className="product-header__menu-credit"><span>经典/通用积分</span><b>{account.balance.balanceCents.toLocaleString()}</b></span>
+                  <span className="product-header__menu-credit"><span>极速通道积分</span><b>{account.balance.expressBalanceCents.toLocaleString()}</b></span>
+                </>
+              ))}
               <Link role="menuitem" href="/account" aria-current={pathname === "/account" ? "page" : undefined} onClick={() => setMenuOpen(false)}>我的账户</Link>
               <Link role="menuitem" href={STORAGE_PAGE} aria-current={pathname === STORAGE_PAGE ? "page" : undefined} onClick={() => setMenuOpen(false)}>存储空间{storage.usage && storage.usage.storageQuotaBytes < UNLIMITED_BYTES ? `（${sizeText(storage.usage.bytesUsed)} / ${sizeText(storage.usage.storageQuotaBytes)}）` : ""}</Link>
               {account?.user.role === "admin" && <Link role="menuitem" href="/admin" aria-current={pathname === "/admin" ? "page" : undefined} onClick={() => setMenuOpen(false)}>管理后台</Link>}

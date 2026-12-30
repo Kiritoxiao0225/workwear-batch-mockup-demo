@@ -24,6 +24,7 @@ import {
   type Job,
   type ArtworkOutput,
   type ImageProvider,
+  type Prices,
 } from "@/lib/client/saas-workbench";
 import {
   readArtworkHandoff,
@@ -50,12 +51,29 @@ type Stage = "checker" | "white" | "dark";
 // What AI read from the request: one entry per picture, waiting for the author to confirm.
 type Plan = { caseId: string; items: { key: string; name: string; text: string }[] };
 type Submit = { name: string; prompt: string; route: Artwork["route"]; transparentBackground: boolean; output?: ArtworkOutput; provider?: ImageProvider };
-// 出图通道, so authors can compare the Codex relay with EvoLink while the relay is on trial.
+// 出图通道: cliproxy 为经典通道（Codex relay），evolink 为极速通道（EvoLink，定价 1.5 倍）。
 const PROVIDERS = [
-  ["cliproxy", "新通道"],
-  ["evolink", "原通道"],
+  ["cliproxy", "经典通道", "速度会慢一点"],
+  ["evolink", "极速通道", "速度会快 1.5 倍"],
 ] as const;
 const PROVIDER_KEY = "mockfits.studio.provider";
+function routeCeilingCredits(
+  prices: Prices,
+  route: Artwork["route"],
+  provider: ImageProvider,
+  transparentBackground: boolean,
+) {
+  if (route === "generate") {
+    if (provider === "evolink") {
+      return transparentBackground
+        ? (prices.generateExpress ?? prices.generate)
+        : (prices.generateExpressOpaque ?? prices.generateExpress ?? prices.generate);
+    }
+    return transparentBackground ? prices.generate : (prices.generateOpaque ?? prices.generate);
+  }
+  if (route === "enhance") return transparentBackground ? prices.enhance : (prices.enhanceOpaque ?? prices.enhance);
+  return transparentBackground ? prices.reuse : (prices.reuseOpaque ?? 0);
+}
 const providerOf = (j?: Job) => {
   if (j?.route !== "generate") return null;
   const p = j.provider ?? j.policy?.generation?.provider;
@@ -144,7 +162,23 @@ export function ArtworkStudioClient() {
     [firstRefSize, setFirstRefSize] = useState<Size | null>(null),
     [stage, setStage] = useState<Stage>("checker"),
     [handoff, setHandoff] = useState<ArtworkHandoff | null>(null),
-    [removing, setRemoving] = useState<Case | null>(null);
+    [removing, setRemoving] = useState<Case | null>(null),
+    [openTip, setOpenTip] = useState<ImageProvider | null>(null);
+  const channelGroupRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!openTip) return;
+    const close = (event: MouseEvent | KeyboardEvent) => {
+      if (event instanceof KeyboardEvent ? event.key === "Escape" : !channelGroupRef.current?.contains(event.target as Node)) {
+        setOpenTip(null);
+      }
+    };
+    document.addEventListener("mousedown", close);
+    document.addEventListener("keydown", close);
+    return () => {
+      document.removeEventListener("mousedown", close);
+      document.removeEventListener("keydown", close);
+    };
+  }, [openTip]);
   // An administrator may hold this account to one route: then that one is used and there is no choice.
   const locked = data?.imageRoute ?? null,
     provider = locked ?? picked;
@@ -467,9 +501,13 @@ export function ArtworkStudioClient() {
       const items = c.analysis?.status === "returned" ? c.analysis.plan : null;
       if (!items?.length)
         throw new Error(c.analysis?.error || "AI 没看出要出几张，请把要求写具体些再试");
-      // One picture: send the author's own words, not AI's restatement.
-      if (items.length === 1) return await submit(c, [single]);
-      setPlan({ caseId: c.caseId, items: items.map((i) => ({ key: crypto.randomUUID(), ...i })) });
+      // Always confirm before spending generation credits, even when AI finds only one picture.
+      setPlan({
+        caseId: c.caseId,
+        items: items.length === 1
+          ? [{ key: crypto.randomUUID(), name: items[0].name || "独立图稿", text: text.trim() }]
+          : items.map((i) => ({ key: crypto.randomUUID(), ...i })),
+      });
     } catch (e) {
       setNotice(e instanceof Error ? e.message : String(e));
     } finally {
@@ -554,7 +592,7 @@ export function ArtworkStudioClient() {
     setNotice("已删除这条图稿");
     await reload();
   }
-  // 停止重试: a 新通道 picture that keeps missing stops at its next turn; one being drawn right now
+  // 停止重试: a 经典通道 picture that keeps missing stops at its next turn; one being drawn right now
   // still arrives. Nothing was charged for the misses.
   async function stopRetry(j: Job) {
     try {
@@ -643,6 +681,13 @@ export function ArtworkStudioClient() {
     if (c.analysis) return "整理未完成";
     return "草稿";
   };
+  const validPlanCount = plan ? plan.items.filter((i) => i.text.trim()).length : 0;
+  const planUnitPrice = prices ? routeCeilingCredits(prices, "generate", provider, transparentBackground) : 0;
+  const activeArt = job ? active?.draft?.artworks.find((a) => a.id === job.artworkId) : undefined;
+  const againProvider = activeArt?.route === "generate" ? (locked ?? activeArt.provider ?? provider) : null;
+  const againCredits = prices && activeArt
+    ? routeCeilingCredits(prices, activeArt.route, againProvider ?? provider, !!activeArt.transparentBackground)
+    : null;
   return (
     <div className="saas-app studio-app">
       <AppHeader />
@@ -890,17 +935,37 @@ export function ArtworkStudioClient() {
                       <div className="field-label">
                         <span>出图通道</span>
                       </div>
-                      <div className="seg full" role="group" aria-label="出图通道">
-                        {PROVIDERS.map(([key, label]) => (
-                          <button key={key} aria-pressed={provider === key} disabled={working} onClick={() => pickProvider(key)}>
-                            {label}
-                          </button>
+                      <div className="seg full channel-seg" ref={channelGroupRef} role="group" aria-label="出图通道">
+                        {PROVIDERS.map(([key, label, tip]) => (
+                          <div key={key} className={"channel-option" + (provider === key ? " on" : "") + (openTip === key ? " tip-open" : "")}>
+                            <button
+                              type="button"
+                              className="channel-btn"
+                              aria-pressed={provider === key}
+                              disabled={working}
+                              onClick={() => pickProvider(key)}
+                            >
+                              {label}
+                            </button>
+                            <button
+                              type="button"
+                              className="channel-tip"
+                              aria-label={`${label}说明`}
+                              aria-expanded={openTip === key}
+                              onClick={() => setOpenTip((cur) => (cur === key ? null : key))}
+                            >
+                              !
+                            </button>
+                            <span className="channel-tip-pop" role="tooltip">
+                              {tip}
+                            </span>
+                          </div>
                         ))}
                       </div>
                       <p className="sub">
                         {provider === "cliproxy"
-                          ? "新通道正在试用，结果旁会显示出图用了几秒；慢或出错时可换原通道再试。"
-                          : "原来一直在用的通道。"}
+                          ? "经典通道消耗经典/通用余额，结果旁会显示出图耗时；需要更快出图可切换极速通道。"
+                          : "极速通道速度更快，定价为经典通道的 1.5 倍，消耗极速通道余额。"}
                       </p>
                     </>
                   )}
@@ -943,12 +1008,20 @@ export function ArtworkStudioClient() {
               )}
               <div className="cost-row">
                 <span>预计冻结</span>
-                <b>{chargeLabel(prices, splitting ? "analyze" : route)}</b>
+                <b>
+                  {splitting
+                    ? chargeLabel(prices, "analyze")
+                    : !prices
+                      ? "读取计价中"
+                      : prices.exempt
+                        ? "内部免计费"
+                        : `最多 ${routeCeilingCredits(prices, route, provider, transparentBackground)} 积分${route === "generate" && provider === "evolink" ? "（极速）" : ""}`}
+                </b>
               </div>
               <div className="start-row">
                 <button
                   className="button primary"
-                  disabled={working || !text.trim() || !prices || storageFull}
+                  disabled={working || !text.trim() || !prices || !data || storageFull}
                   onClick={() => void begin(splitting)}
                 >
                   {planning ? "AI 正在拆…" : busy ? "正在提交…" : splitting ? "让 AI 拆分" : "开始制作"}
@@ -1061,7 +1134,7 @@ export function ArtworkStudioClient() {
                   ) : jobPending && job.retries ? (
                     <div className="empty" role="status">
                       <i className="spin big" aria-hidden="true" />
-                      <h3>{job.status === "running" ? `正在重试（第 ${job.retries + 1} 次）` : "新通道这次没出图，等待自动重试"}</h3>
+                      <h3>{job.status === "running" ? `正在重试（第 ${job.retries + 1} 次）` : "经典通道这次没出图，等待自动重试"}</h3>
                       <p>
                         {job.status === "queued" && job.retryAt ? `${when(job.retryAt)} 再试；` : ""}
                         {job.error}。关掉页面也会继续。
@@ -1124,17 +1197,21 @@ export function ArtworkStudioClient() {
               <div className="col-foot result-tools">
                 <button
                   className="button sm primary"
-                  disabled={busy || !prices}
+                  disabled={busy || !prices || !data || validPlanCount === 0}
                   onClick={() => void confirmPlan()}
                 >
-                  {busy ? "正在提交…" : `出这 ${plan.items.length} 张`}
+                  {busy ? "正在提交…" : `出这 ${validPlanCount} 张`}
                 </button>
                 <button className="button sm" disabled={busy} onClick={() => setPlan(null)}>
                   先不出
                 </button>
                 <span className="grow" />
                 <span className="tiny muted">
-                  {prices?.exempt ? "内部免计费" : prices ? `最多 ${prices.generate * plan.items.length} 积分` : ""}
+                  {prices?.exempt
+                    ? "内部免计费"
+                    : prices
+                      ? `最多 ${planUnitPrice * validPlanCount} 积分${provider === "evolink" ? "（极速）" : ""}`
+                      : ""}
                 </span>
               </div>
             ) : job ? (
@@ -1159,11 +1236,13 @@ export function ArtworkStudioClient() {
               ))}
               <button
                 className="button sm"
-                title="这张的要求再做一张，另算一次制作"
-                disabled={!active || !job || working || !prices}
+                title={againProvider
+                  ? `按「${againProvider === "evolink" ? "极速通道" : "经典通道"}」再做一张${againCredits !== null && !prices?.exempt ? `（最多 ${againCredits} 积分）` : ""}`
+                  : "这张的要求再做一张，另算一次制作"}
+                disabled={!active || !job || working || !prices || !data}
                 onClick={() => void again()}
               >
-                再来一张
+                {againProvider === "evolink" ? "再来一张（极速）" : "再来一张"}
               </button>
               <span className="grow" />
               <button

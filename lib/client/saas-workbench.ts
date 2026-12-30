@@ -1,7 +1,7 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
 export type ArtworkOutput = { ratio: import("../artwork-output-size").OutputRatio; resolution: import("../artwork-output-size").OutputResolution };
-/** 出图通道: cliproxy is 新通道 (Codex relay), evolink 原通道. */
+/** 出图通道: cliproxy is 经典通道 (Codex relay), evolink 极速通道 (EvoLink). */
 export type ImageProvider = "cliproxy" | "evolink";
 export type Artwork = {
   id: string;
@@ -46,7 +46,7 @@ export type Job = {
   /** Jobs made before 出图通道 existed record their route only here. */
   policy?: { generation?: { provider?: string } };
   steps?: { name: string; status: string; elapsedMs?: number }[];
-  /** 新通道 misses so far; while queued it waits until `retryAt` and tries again. */
+  /** 经典通道 misses so far; while queued it waits until `retryAt` and tries again. */
   retries?: number;
   retryAt?: string;
 };
@@ -145,8 +145,13 @@ export function totalCost(c: Case): CostLabel {
 export type Prices = {
   analyze: number;
   generate: number;
+  generateOpaque?: number;
+  generateExpress?: number;
+  generateExpressOpaque?: number;
   enhance: number;
+  enhanceOpaque?: number;
   reuse: number;
+  reuseOpaque?: number;
   exempt: boolean;
 };
 export const labels = [
@@ -250,13 +255,19 @@ export function usePrices() {
   const [prices, setPrices] = useState<Prices | null>(null);
   useEffect(() => {
     let alive = true;
-    void batchAPI<Prices>("/api/prices")
-      .then((p) => {
-        if (alive) setPrices(p);
-      })
-      .catch(() => {});
+    const read = () => {
+      void batchAPI<Prices>("/api/prices")
+        .then((p) => {
+          if (alive) setPrices(p);
+        })
+        .catch(() => {});
+    };
+    read();
+    const focused = () => read();
+    window.addEventListener("focus", focused);
     return () => {
       alive = false;
+      window.removeEventListener("focus", focused);
     };
   }, []);
   return prices;

@@ -607,9 +607,115 @@ try {
     { params: Promise.resolve({ id: signedIn.user.id }) });
   check(await routeOf() === null, '没定通道的账号由自己选');
   check((await setRoute(signedIn.token, 'evolink')).status === 403, '普通账号不能给自己定通道');
-  check((await setRoute(adminLogin.token, 'ark')).status === 400 && await routeOf() === null, '只能定新通道或原通道');
-  check((await setRoute(adminLogin.token, 'evolink')).status === 200 && await routeOf() === 'evolink', '管理员定了原通道就按原通道');
+  check((await setRoute(adminLogin.token, 'ark')).status === 400 && await routeOf() === null, '只能定经典通道或极速通道');
+  check((await setRoute(adminLogin.token, 'evolink')).status === 200 && await routeOf() === 'evolink', '管理员定了极速通道就按极速通道');
   check((await setRoute(adminLogin.token, null)).status === 200 && await routeOf() === null, '改回由账号自己选');
+
+  // ---- 极速通道独立余额 + 1.5 倍定价（041） ----
+  check(applied.includes('041_express_credits.sql'), '041 迁移已执行');
+  const { POST: adminBalanceRoute } = await import('../app/api/admin/balance/route');
+  const { expressPriceSnapshot } = await import('../lib/server/credits');
+  const balBeforeExpress = await creditBalance(payer);
+  check(balBeforeExpress.expressBalanceCents === 0 && balBeforeExpress.expressHeldCents === 0, '新账号极速余额初始为 0');
+
+  const rawSnap = await currentPrices();
+  const expressSnap = expressPriceSnapshot(rawSnap);
+  const stdGenMicro = rawSnap.prices.find(p => p.action === 'generate')!.userMicroCents;
+  const expGenMicro = expressSnap.prices.find(p => p.action === 'generate')!.userMicroCents;
+  check(expGenMicro === Math.ceil((stdGenMicro * 3) / 2), '极速通道生图定价是经典通道的 1.5 倍');
+  const expressCeiling = microToCents(ceilingMicroCents(rawSnap, { route: 'generate', wallet: 'express' }));
+  // 极速余额为 0 时即使经典余额充足，也不能走极速通道
+  await rejects(() => catalogTransaction(client => holdCredits(client, {
+    id: 'hold:express-empty', tenantId: payer, kind: 'production', jobRef: 'W-exp/0',
+    billingMode: 'charge', amountCents: expressCeiling, snapshot: expressSnap, wallet: 'express',
+  })), 402, '极速通道余额不足');
+  // 管理员通过 /api/admin/balance 分别给经典和极速充值
+  const balRes = await adminBalanceRoute(new NextRequest(`${origin}/api/admin/balance`, {
+    method: 'POST',
+    headers: { origin, cookie: `catalog_session=${adminLogin.token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ tenantId: payer, balanceCents: balBeforeExpress.balanceCents + 200, expressBalanceCents: 300, reason: '分通道充值' }),
+  }));
+  check(balRes.status === 200, '管理员可同时设置经典和极速通道余额');
+  const balAfterTopup = await creditBalance(payer);
+  check(balAfterTopup.balanceCents === balBeforeExpress.balanceCents + 200, '经典余额到账');
+  check(balAfterTopup.expressBalanceCents === 300, '极速余额到账');
+  // 极速通道冻结与结算只动极速余额，不动经典余额
+  await catalogTransaction(client => holdCredits(client, {
+    id: 'hold:express-1', tenantId: payer, kind: 'production', jobRef: 'W-exp/1',
+    billingMode: 'charge', amountCents: expressCeiling, snapshot: expressSnap, wallet: 'express',
+  }));
+  const afterExpressHold = await creditBalance(payer);
+  check(afterExpressHold.balanceCents === balAfterTopup.balanceCents, '极速冻结不动经典余额');
+  check(afterExpressHold.expressBalanceCents === 300 - expressCeiling && afterExpressHold.expressHeldCents === expressCeiling, '极速冻结扣极速余额');
+  await settleHold('hold:express-1', payer, [{ action: 'generate', billable: true, certain: true, attemptId: 'att-exp-1' }]);
+  const afterExpressSettle = await creditBalance(payer);
+  const expectedExpressGenCents = microToCents(expGenMicro);
+  check(afterExpressSettle.balanceCents === balAfterTopup.balanceCents, '极速结算不动经典余额');
+  check(afterExpressSettle.expressHeldCents === 0 && afterExpressSettle.expressBalanceCents === 300 - expectedExpressGenCents, '极速按 1.5 倍结算并退回多冻结部分');
+  const expLedger = await db.query("SELECT wallet FROM credit_ledger WHERE hold_id='hold:express-1' ORDER BY created_at ASC");
+  check(expLedger.rows.length === 2 && expLedger.rows.every(r => r.wallet === 'express'), '极速流水记录 wallet=express');
+
+  // ---- 评审回归验证：并发原子增量充值、余额+上限同事务、非透明不冻抠图、状态机保护、花费统计 ----
+  const { disputedHolds } = await import('../lib/server/credits');
+  // 1) 并发增量充值（mode='topup'）两次各 +100 和 +20，不会互相覆盖，总计 +120
+  const beforeTopup = await creditBalance(payer);
+  const [topupA, topupB] = await Promise.all([
+    adminBalanceRoute(new NextRequest(`${origin}/api/admin/balance`, {
+      method: 'POST', headers: { origin, cookie: `catalog_session=${adminLogin.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'topup', tenantId: payer, expressDeltaCents: 100, reason: '并发充值A' }),
+    })),
+    adminBalanceRoute(new NextRequest(`${origin}/api/admin/balance`, {
+      method: 'POST', headers: { origin, cookie: `catalog_session=${adminLogin.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'topup', tenantId: payer, expressDeltaCents: 20, reason: '并发充值B' }),
+    })),
+  ]);
+  check(topupA.status === 200 && topupB.status === 200, '并发增量充值均成功');
+  const afterTopup = await creditBalance(payer);
+  check(afterTopup.expressBalanceCents === beforeTopup.expressBalanceCents + 120, '并发增量充值原子累加不覆盖');
+
+  // 2) 增量充值 + 越界每日上限同请求：整单被拒绝，余额纹丝不动（不部分提交）
+  const badCapRes = await adminBalanceRoute(new NextRequest(`${origin}/api/admin/balance`, {
+    method: 'POST', headers: { origin, cookie: `catalog_session=${adminLogin.token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ mode: 'topup', tenantId: payer, expressDeltaCents: 50, dailyCapCents: 100_000_001, reason: '越界上限' }),
+  }));
+  check(badCapRes.status === 400, '越界每日上限被拦截');
+  check((await creditBalance(payer)).expressBalanceCents === afterTopup.expressBalanceCents, '上限校验失败时不扣不加余额');
+
+  // 3) 未勾选透明背景的极速任务：仅冻结 51（不含抠图 29）
+  const opaqueExpressCeiling = microToCents(ceilingMicroCents(rawSnap, { route: 'generate', wallet: 'express', transparentBackground: false }));
+  check(opaqueExpressCeiling === expectedExpressGenCents && opaqueExpressCeiling < expressCeiling, '不透明极速任务只冻结生图价不含抠图');
+
+  // 4) 锁定极速通道且余额不足时提示不误导切经典
+  let lockedMsg = '';
+  try {
+    await catalogTransaction(client => holdCredits(client, {
+      id: 'hold:locked-exp-short', tenantId: payer, kind: 'production', jobRef: 'W-exp/locked',
+      billingMode: 'charge', amountCents: afterTopup.expressBalanceCents + 50, snapshot: expressSnap, wallet: 'express', lockedExpress: true,
+    }));
+  } catch (e) { lockedMsg = e instanceof Error ? e.message : ''; }
+  check(lockedMsg.includes('请联系管理员充值') && !lockedMsg.includes('经典通道'), '锁定极速余额不足时不提示切经典通道');
+
+  // 5) 状态机保护：held 不可被人工裁定，disputed 不可被自动 settle/release 覆盖，且 disputedHolds 可见
+  await catalogTransaction(client => holdCredits(client, {
+    id: 'hold:state-guard', tenantId: payer, kind: 'production', jobRef: 'W-exp/guard',
+    billingMode: 'charge', amountCents: expressCeiling, snapshot: expressSnap, wallet: 'express',
+  }));
+  await rejects(() => adjudicateHold('hold:state-guard', payer, 'charge', adminId), 409, '运行中 held 不可被人工裁定');
+  const toDispute = await settleHold('hold:state-guard', payer, [{ action: 'generate', billable: true, certain: false, attemptId: 'att-guard-1' }]);
+  check(toDispute.state === 'disputed', '未知回执进入 disputed');
+  const replaySettle = await settleHold('hold:state-guard', payer, []);
+  check(replaySettle.state === 'disputed', '自动 settle 不覆盖 disputed');
+  const replayRelease = await releaseHold('hold:state-guard', payer, '误释放');
+  check(replayRelease.state === 'disputed', '自动 release 不覆盖 disputed');
+  check((await disputedHolds(200)).some(d => d.id === 'hold:state-guard' && d.wallet === 'express'), 'disputedHolds 直接命中极速待裁定');
+  const guardRuled = await adjudicateHold('hold:state-guard', payer, 'refund', adminId);
+  check(guardRuled.state === 'released', '人工裁定后正常释放极速冻结');
+
+  // 6) 租户 30 天花费 SQL 统计实扣额为正数（不再因退回额变负）
+  const tenantsRes = await adminTenantsRoute(adminRequest(adminLogin.token));
+  const tenantsData = await tenantsRes.json() as { tenants: { id: string; spent30dCents: number }[] };
+  const payerRow = tenantsData.tenants.find(t => t.id === payer);
+  check(Boolean(payerRow && payerRow.spent30dCents >= expectedExpressGenCents), 'admin/tenants 近 30 天花费统计为正数实扣额');
 
   // ---- 交付保护：任何新租户都不得占用 main ----
   const workspaces = await db.query("SELECT count(*)::int AS n FROM tenants WHERE workspace='main'");

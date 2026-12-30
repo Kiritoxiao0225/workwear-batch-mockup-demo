@@ -3,6 +3,7 @@ import { pagesFor, type AppPage } from '@/lib/app-pages';
 import { CatalogHttpError, INTERNAL_TENANT_ID } from './catalog-auth';
 import { catalogDatabase, catalogTransaction } from './catalog-database';
 import type { ArtworkRoute } from './page-access';
+import type { CreditWallet } from './credits';
 
 /**
  * Where a charge came from. 成衣效果图 and 批量生成 moved to the offline app but their past charges
@@ -47,7 +48,7 @@ export async function listAccounts(range: { from: Date; to: Date }) {
       `SELECT u.id, u.email, u.display_name, u.role, u.disabled, u.created_at, u.admin_note, u.allowed_pages, u.artwork_route,
               u.tenant_id, t.name AS tenant_name, t.workspace, t.billing_mode, t.disabled AS tenant_disabled, t.daily_spend_cap_cents,
               t.storage_quota_bytes, tu.bytes_used,
-              c.balance_cents, c.held_cents,
+              c.balance_cents, c.held_cents, c.express_balance_cents, c.express_held_cents,
               (SELECT count(*)::int FROM users x WHERE x.tenant_id = u.tenant_id) AS members,
               (SELECT max(s.created_at) FROM sessions s WHERE s.user_id = u.id) AS last_login,
               (SELECT coalesce(json_agg(json_build_object('kind', i.kind, 'identifier', i.identifier) ORDER BY i.created_at), '[]'::json)
@@ -96,6 +97,8 @@ export async function listAccounts(range: { from: Date; to: Date }) {
       storage: { bytesUsed: Number(row.bytes_used ?? 0), storageQuotaBytes: Number(row.storage_quota_bytes) },
       balanceCents: Number(row.balance_cents ?? 0),
       heldCents: Number(row.held_cents ?? 0),
+      expressBalanceCents: Number(row.express_balance_cents ?? 0),
+      expressHeldCents: Number(row.express_held_cents ?? 0),
       spentCents: Object.values(spendByPage).reduce((sum, cents) => sum + (cents ?? 0), 0),
       spendByPage,
     };
@@ -110,10 +113,10 @@ export async function accountDetail(userId: string) {
   const { tenant_id: tenantId, workspace } = user.rows[0] as { tenant_id: string; workspace: string };
   const [holds, adjustments, entries] = await Promise.all([
     catalogDatabase().query(
-      `SELECT id, kind, job_ref, state, billing_mode, amount_cents, settled_cents, created_at, resolved_at
+      `SELECT id, kind, job_ref, state, billing_mode, wallet, amount_cents, settled_cents, created_at, resolved_at
          FROM credit_holds WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 200`, [tenantId]),
     catalogDatabase().query(
-      `SELECT l.kind, l.amount_cents, l.balance_after, l.reason, l.created_at, o.display_name AS operator
+      `SELECT l.kind, l.wallet, l.amount_cents, l.balance_after, l.reason, l.created_at, o.display_name AS operator
          FROM credit_ledger l LEFT JOIN users o ON o.id = l.operator_id
         WHERE l.tenant_id = $1 AND l.kind IN ('grant', 'adjust') ORDER BY l.created_at DESC LIMIT 100`, [tenantId]),
     caseEntries([workspace]),
@@ -124,12 +127,14 @@ export async function accountDetail(userId: string) {
       page: pageOf(row.kind as string, row.job_ref as string, entries.get(workspace)),
       jobRef: row.job_ref as string,
       state: row.state as 'held' | 'settled' | 'released' | 'disputed',
+      wallet: (row.wallet ?? 'standard') as CreditWallet,
       exempt: row.billing_mode === 'exempt',
       heldCents: Number(row.amount_cents),
       settledCents: row.settled_cents === null ? null : Number(row.settled_cents),
       createdAt: iso(row.created_at),
     })),
     adjustments: adjustments.rows.map((row: Row) => ({
+      wallet: (row.wallet ?? 'standard') as CreditWallet,
       amountCents: Number(row.amount_cents), balanceAfter: Number(row.balance_after),
       reason: row.reason as string, operator: (row.operator as string | null) ?? null, createdAt: iso(row.created_at),
     })),

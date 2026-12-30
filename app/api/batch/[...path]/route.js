@@ -57,7 +57,7 @@ async function handle(request,context){
   // Upload chunks are kept in batch_documents outside the storage quota; they are rate limited per workspace instead.
   if(write&&['api/cases/image','api/supplements/chunk','api/production/edit/chunk'].includes(path))await limitUploads('upload-chunk:'+workspace,CHUNK_WINDOWS);
   const body=write?JSON.parse((await catalogBody(request,4*1024*1024)).toString('utf8')):Object.fromEntries(url.searchParams);
-  const result=await cloudStorage(async adapter=>{if(!['api/mockups','api/mockups/prepare','api/garments','api/wps/sync'].includes(path))await adapter.preload();return service(CLOUD_ROOT,'/'+path,request.method,body,{enqueue:task=>adapter.enqueue(task),scheduleSync:()=>enqueueWpsSync(),stopProduction:id=>flagStop(workspace,id),workspace,wpsOnly,route});},{workspace});
+  const result=await cloudStorage(async adapter=>{if(!['api/mockups','api/mockups/prepare','api/garments','api/wps/sync'].includes(path))await adapter.preload();return service(CLOUD_ROOT,'/'+path,request.method,body,{enqueue:task=>adapter.enqueue(task),scheduleSync:()=>enqueueWpsSync(),stopProduction:id=>flagStop(workspace,id),workspace,wpsOnly,route,exempt:tenant.billingMode==='exempt'});},{workspace,lockedRoute:route});
   if(path==='api/requirements'){
    result.storage='cloud';result.imageRoute=route;[result.workerOnline,result.activity,result.wpsSync]=await Promise.all([queueHealth(workspace),queueActivity(workspace),internal?readWpsSyncStatus():null]);
    if(wpsOnly){const ids=new Set(result.cases.map(item=>item.caseId));result.activity=result.activity.filter(item=>item.kind==='sync'||ids.has(item.caseId));}

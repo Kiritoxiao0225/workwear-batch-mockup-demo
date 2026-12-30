@@ -3,8 +3,8 @@ import { CatalogHttpError } from './catalog-auth';
 import { catalogDatabase, catalogTransaction } from './catalog-database';
 import { tenantByWorkspace } from './tenant-scope';
 import {
-  ceilingMicroCents, currentPrices, holdCredits, microToCents, releaseHold, settleHold,
-  type AttemptOutcome, type HoldKind,
+  ceilingMicroCents, currentPrices, expressPriceSnapshot, holdCredits, microToCents, releaseHold, settleHold,
+  type AttemptOutcome, type CreditWallet, type HoldKind,
 } from './credits';
 
 /**
@@ -16,7 +16,7 @@ import {
  * is the only position that covers both.
  */
 
-export type ReservationPlan = { route?: 'generate' | 'enhance' | 'reuse'; analyze?: boolean; recognize?: boolean };
+export type ReservationPlan = { route?: 'generate' | 'enhance' | 'reuse'; analyze?: boolean; recognize?: boolean; wallet?: CreditWallet; transparentBackground?: boolean };
 
 const holdIdFor = (workspace: string, jobId: string) => `${workspace}:${jobId}`;
 
@@ -46,13 +46,15 @@ export async function reserveCredits(input: {
   if (!tenant) throw new CatalogHttpError(403,'工作区不存在或已停用');
   if (tenant.billingMode==='exempt') return null;
 
-  const snapshot = await currentPrices();
-  const amountCents = microToCents(ceilingMicroCents(snapshot, input.plan));
+  const wallet: CreditWallet = input.plan.wallet ?? 'standard';
+  const rawPrices = await currentPrices();
+  const snapshot = wallet === 'express' ? expressPriceSnapshot(rawPrices) : rawPrices;
+  const amountCents = microToCents(ceilingMicroCents(rawPrices, input.plan));
   const id = holdIdFor(input.workspace, input.jobId);
 
   await catalogTransaction(client => holdCredits(client, {
     id, tenantId: tenant.id, kind: input.kind, jobRef: input.jobRef,
-    billingMode: tenant.billingMode, amountCents, snapshot,
+    billingMode: tenant.billingMode, amountCents, snapshot, wallet,
   }));
   return { holdId: id, tenantId: tenant.id, amountCents, billingMode: tenant.billingMode };
 }

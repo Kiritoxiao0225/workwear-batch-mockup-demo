@@ -92,7 +92,7 @@ test('原比例按图1换算成比例交给出图；模型没按比例时提示�
   assert.match(r.warning, /没按 2:3 出图/u);
 });
 
-// 出图通道: the author picks 新通道 (relay) or 原通道 (EvoLink) per picture to compare their speed.
+// 出图通道: the author picks 经典通道 (relay) or 极速通道 (EvoLink) per picture.
 async function studioJob(t, artwork, route) {
   const root = await mkdtemp(resolve(tmpdir(), 'cliproxy-provider-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -104,7 +104,7 @@ async function studioJob(t, artwork, route) {
   return { job, input, root };
 }
 
-test('通道在下单时定下：选了原通道就记原通道，没选按默认；换通道是另一单', async t => {
+test('通道在下单时定下：选了极速通道就记极速通道，没选按默认；换通道是另一单', async t => {
   const before = process.env.ARTWORK_IMAGE_PROVIDER;
   t.after(() => { if (before === undefined) delete process.env.ARTWORK_IMAGE_PROVIDER; else process.env.ARTWORK_IMAGE_PROVIDER = before; });
   process.env.ARTWORK_IMAGE_PROVIDER = 'cliproxy';
@@ -143,7 +143,7 @@ test('页面只能选这两个通道', async () => {
   assert.throws(() => validateRequirementDraft(draft('ark'), []), /制作要求格式无效/u);
 });
 
-test('选了原通道就交给 EvoLink；没开通的通道直接说明，不发请求', async t => {
+test('选了极速通道就交给 EvoLink；没开通的通道直接说明，不发请求', async t => {
   const keys = ['ARTWORK_IMAGE_PROVIDER', 'CLIPROXY_API_KEY', 'CLIPROXY_API_BASE_URL', 'EVOLINK_API_KEY', 'A_ANALYSIS_ENV_FILE'];
   const saved = { fetch: globalThis.fetch, env: Object.fromEntries(keys.map(k => [k, process.env[k]])) };
   t.after(() => { globalThis.fetch = saved.fetch; for (const k of keys) if (saved.env[k] === undefined) delete process.env[k]; else process.env[k] = saved.env[k]; });
@@ -157,14 +157,14 @@ test('选了原通道就交给 EvoLink；没开通的通道直接说明，不发
   assert.deepEqual(urls, ['https://api.evolink.ai/v1/images/generations']);
   delete process.env.EVOLINK_API_KEY; urls.length = 0;
   await assert.rejects((await configuredProduction()).generate({ prompt: '徽章', images: [], imageIds: [], provider: 'evolink' }, dir),
-    e => e.definiteFailure === true && /原通道暂未开通/u.test(e.message));
+    e => e.definiteFailure === true && /极速通道暂未开通/u.test(e.message));
   assert.deepEqual(urls, [], '没有发出任何请求');
 });
 
 // 2026-10-24 01:28–02:01: the relay was slow and every picture past 300 s failed for good. A
 // picture the relay did not deliver costs nothing, so it goes back in the queue until it comes or
 // a person presses 停止重试.
-test('新通道没出图：超时、限速、出错、没返回图都可重试且不扣费；授权失效、请求被拒不重试', async t => {
+test('经典通道没出图：超时、限速、出错、没返回图都可重试且不扣费；授权失效、请求被拒不重试', async t => {
   const keys = ['ARTWORK_IMAGE_PROVIDER', 'CLIPROXY_API_KEY', 'CLIPROXY_API_BASE_URL', 'A_ANALYSIS_ENV_FILE'];
   const saved = { fetch: globalThis.fetch, env: Object.fromEntries(keys.map(k => [k, process.env[k]])) };
   t.after(() => { globalThis.fetch = saved.fetch; for (const k of keys) if (saved.env[k] === undefined) delete process.env[k]; else process.env[k] = saved.env[k]; });
@@ -190,10 +190,10 @@ test('新通道没出图：超时、限速、出错、没返回图都可重试�
   }
 });
 
-test('新通道没出图就回队列：1、2、5、10 分钟后再试，一直试到出图；中途不扣费', async t => {
+test('经典通道没出图就回队列：1、2、5、10 分钟后再试，一直试到出图；中途不扣费', async t => {
   const { stepAttempts } = await import('../runtime/service.mjs');
   const { job, root: jobRoot } = await studioJob(t, { provider: 'cliproxy', transparentBackground: false });
-  const miss = () => { throw Object.assign(new Error('新通道连接中断或超时', { cause: Object.assign(new Error('Headers Timeout Error'), { code: 'UND_ERR_HEADERS_TIMEOUT' }) }), { definiteFailure: true, relayRetry: true }); };
+  const miss = () => { throw Object.assign(new Error('经典通道连接中断或超时', { cause: Object.assign(new Error('Headers Timeout Error'), { code: 'UND_ERR_HEADERS_TIMEOUT' }) }), { definiteFailure: true, relayRetry: true }); };
   const waits = [];
   for (let n = 1; n <= 5; n++) {
     const before = Date.now();
@@ -201,7 +201,7 @@ test('新通道没出图就回队列：1、2、5、10 分钟后再试，一直�
     assert.equal(r.status, 'queued');
     assert.equal(r.retries, n);
     assert.equal(r.steps.at(-1).status, 'failed', '没出图不算钱');
-    assert.match(r.error, /等待服务响应超时.*分钟后自动重试（已试 \d 次），新通道不扣费/u);
+    assert.match(r.error, /等待服务响应超时.*分钟后自动重试（已试 \d 次），经典通道不扣费/u);
     waits.push(Math.round((Date.parse(r.retryAt) - before) / 60_000));
     assert.deepEqual(stepAttempts(r), [], '重试期间没有可收费的调用');
   }
@@ -213,7 +213,7 @@ test('新通道没出图就回队列：1、2、5、10 分钟后再试，一直�
   assert.equal(stepAttempts(done).length, 1, '只收出图那一次');
 });
 
-test('原通道不自动重试；余额不足说清楚换新通道', async t => {
+test('极速通道不自动重试；余额不足说清楚换经典通道', async t => {
   const keys = ['ARTWORK_IMAGE_PROVIDER', 'EVOLINK_API_KEY', 'A_ANALYSIS_ENV_FILE'];
   const saved = { fetch: globalThis.fetch, env: Object.fromEntries(keys.map(k => [k, process.env[k]])) };
   t.after(() => { globalThis.fetch = saved.fetch; for (const k of keys) if (saved.env[k] === undefined) delete process.env[k]; else process.env[k] = saved.env[k]; });
@@ -223,7 +223,7 @@ test('原通道不自动重试；余额不足说清楚换新通道', async t => 
   t.after(() => rm(dir, { recursive: true, force: true }));
   globalThis.fetch = async () => new Response('{}', { status: 402 });
   await assert.rejects((await configuredProduction()).generate({ prompt: '徽章', images: [], imageIds: [], provider: 'evolink' }, dir),
-    e => !e.relayRetry && e.definiteFailure === true && /余额不足.*新通道/u.test(e.message));
+    e => !e.relayRetry && e.definiteFailure === true && /额度不足.*经典通道/u.test(e.message));
 });
 
 test('后台：重试中的任务交还队列时间；停止重试就结束并退回；出图途中被打断也回队列', async t => {
@@ -231,7 +231,7 @@ test('后台：重试中的任务交还队列时间；停止重试就结束并�
   const { job, root } = await studioJob(t, { provider: 'cliproxy', transparentBackground: false });
   await saveJSON(resolve(root, 'manifest.json'), { run: {}, cases: [{ caseId: 'T', entry: 'studio', sourceText: '原文', images: [] }] });
   const task = { kind: 'production', workspace: 'main', payload: { jobId: job.id, caseId: 'T' } };
-  const miss = { generate: () => { throw Object.assign(new Error('生图接口HTTP 502（新通道暂时出错）'), { definiteFailure: true, relayRetry: true }); } };
+  const miss = { generate: () => { throw Object.assign(new Error('生图接口HTTP 502（经典通道暂时出错）'), { definiteFailure: true, relayRetry: true }); } };
   const r = await executeTask(root, task, () => {}, { productionFactory: async () => miss });
   assert.ok(Date.parse(r.retryAt) > Date.now(), 'worker 按这个时间把队列行放回去');
   await executeTask(root, { ...task, payload: { ...task.payload, stop: true } }, () => {}, { productionFactory: async () => { throw Error('停止后不应再出图'); } });
@@ -253,7 +253,7 @@ test('后台：重试中的任务交还队列时间；停止重试就结束并�
   assert.equal(after.steps[0].status, 'failed');
 });
 
-test('参考图发给新通道前缩到长边 1536：大照片转 JPEG，透明图保留 PNG，小图原样', async () => {
+test('参考图发给经典通道前缩到长边 1536：大照片转 JPEG，透明图保留 PNG，小图原样', async () => {
   const { relayReference } = await import('../adapters/production-images.mjs');
   const photo = await sharp({ create: { width: 2976, height: 4464, channels: 3, background: '#a85' } }).jpeg().toBuffer();
   const sized = await relayReference(photo);
